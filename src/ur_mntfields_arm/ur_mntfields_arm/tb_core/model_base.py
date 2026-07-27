@@ -6,6 +6,7 @@ import torch
 
 from ur_mntfields_arm.tb_core import model_function_metric as model_function
 from ur_mntfields_arm.tb_core import model_network_metric as model_network
+from ur_mntfields_arm.tb_core import model_network_mntfields_tb
 
 
 class Model:
@@ -35,6 +36,9 @@ class Model:
         shell_normal_loss_weight: float = 0.1,
         false_free_loss_weight: float = 2.0,
         consistency_loss_weight: float = 0.01,
+        time_expert_speed_supervision: bool = False,
+        network_variant: str = "factorized",
+        factorized_arrival_time: bool = True,
     ):
         self.folder = folder
         self.dim = dim
@@ -90,6 +94,9 @@ class Model:
             "false_free_loss_weight": float(false_free_loss_weight),
             "consistency_loss_weight": float(consistency_loss_weight),
         }
+        self.time_expert_speed_supervision = bool(time_expert_speed_supervision)
+        self.network_variant = str(network_variant)
+        self.factorized_arrival_time = bool(factorized_arrival_time)
         self.B = None
         self.last_loss = 1.0
         self.prev_state_queue = []
@@ -108,17 +115,27 @@ class Model:
             a=-2.0 * self.B_scale,
             b=2.0 * self.B_scale,
         )
-        self.network = model_network.NN(self.Params["Device"], self.dim, self.B)
+        network_module = (
+            model_network_mntfields_tb
+            if self.network_variant == "mntfields_tb"
+            else model_network
+        )
+        self.network = network_module.NN(self.Params["Device"], self.dim, self.B)
         self.network.apply(self.network.init_weights)
         # Runtime certification uses p(unsafe) < 0.10. Start the binary head
         # with a useful free-space prior instead of p=0.5 everywhere; focal
         # BCE still supplies a large gradient for exact unsafe labels.
-        with torch.no_grad():
-            self.network.geometry_output.bias[1] = -2.9444389791664403
+        if hasattr(self.network, "geometry_output"):
+            with torch.no_grad():
+                self.network.geometry_output.bias[1] = -2.9444389791664403
         self.network.float()
         self.network.to(self.Params["Device"])
         self.function = model_function.Function(
-            self.folder, self.Params["Device"], self.network, self.dim
+            self.folder,
+            self.Params["Device"],
+            self.network,
+            self.dim,
+            factorized_arrival_time=self.factorized_arrival_time,
         )
         self._apply_loss_config()
         self.optimizer = torch.optim.AdamW(
@@ -243,17 +260,27 @@ class Model:
             time_speed0, time_speed1 = self.function._speed_from_time_gradient(dtime, self.dim)
             idx0 = torch.arange(len(points), device=self.device) * 2
             idx1 = idx0 + 1
-            state_target0 = pred_speed[idx0].detach()
-            state_target1 = pred_speed[idx1].detach()
+            # Eq. 12 supervises the speed implied by the travel-time gradient
+            # with measured expert speed, not with an auxiliary network
+            # prediction. Using pred_speed.detach() here allowed the geometry
+            # head to learn an obstacle while the time field continued to see
+            # it as free space (observed as 0.015 versus 0.827 at the shelf).
+            if self.time_expert_speed_supervision:
+                time_target0 = target_speed[idx0].detach()
+                time_target1 = target_speed[idx1].detach()
+            else:
+                # Preserve the established C-space auxiliary-head coupling;
+                # workspace mode opts into direct Eq. 12 supervision below.
+                time_target0 = pred_speed[idx0].detach()
+                time_target1 = pred_speed[idx1].detach()
             consistency = 0.5 * (
-                torch.nn.functional.smooth_l1_loss(time_speed0, state_target0)
-                + torch.nn.functional.smooth_l1_loss(time_speed1, state_target1)
+                torch.nn.functional.smooth_l1_loss(time_speed0, pred_speed[idx0].detach())
+                + torch.nn.functional.smooth_l1_loss(time_speed1, pred_speed[idx1].detach())
             )
-            pair_targets = torch.stack((state_target0, state_target1), dim=1)
+            pair_targets = torch.stack((time_target0, time_target1), dim=1)
             pair_normals = torch.cat((target_normal[idx0], target_normal[idx1]), dim=1)
-            # The existing travel-time/Eikonal objective retains its own 0.01
-            # weights. Geometry targets are detached; direction learning may
-            # not reshape the state safety head.
+            # The travel-time/Eikonal objective consumes fixed expert labels;
+            # its gradient cannot reshape the state safety targets.
             pair_loss, _pair_loss_n, _ = self.function.Loss(
                 points, pair_targets, pair_normals, beta=1.0, gamma=0.001, epoch=self.epoch
             )

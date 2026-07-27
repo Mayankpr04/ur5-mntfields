@@ -7,7 +7,7 @@ collision_cloud="${3:-}"
 anchor_route="${4:-false}"
 
 if [[ -z "${mode}" ]]; then
-  echo "usage: $0 {rrt|field|field_anchor|field_collision} [checkpoint.pt] [step_NNNNNN.npz|cloud.npy] [true|false anchor route]" >&2
+  echo "usage: $0 {workspace|rrt|field|field_anchor|field_collision} [checkpoint.pt] [step_NNNNNN.npz|cloud.npy] [true|false anchor route]" >&2
   exit 2
 fi
 
@@ -27,6 +27,26 @@ if [[ -n "${collision_cloud}" ]]; then
 fi
 
 case "${mode}" in
+  workspace)
+    planner=(
+      field_space_backend:=workspace
+      planner_type:=workspace_field
+      allow_uncertified_workspace_checkpoint:=true
+      field_precheck_enabled:=true
+      collision_aware_field_rollout:=true
+      trajectory_collision_validation_enabled:=true
+      workspace_planning_time_limit_s:=5.0
+      workspace_rollout_candidates:=32
+      workspace_rollout_ik_candidates:=4
+      workspace_rollout_max_detour_m:=0.50
+      workspace_rollout_ik_workers:=1
+      # Preserve the workspace-to-IK route during diagnostics. The workspace
+      # planner already performs learned-space shortcutting and exact dense
+      # arm validation; a second geometric shortcut hides the generated path.
+      planner_shortcut:=false
+      path_shortcut_max_passes:=0
+    )
+    ;;
   rrt)
     planner=(
       planner_type:=rrt_connect
@@ -88,7 +108,7 @@ case "${mode}" in
     )
     ;;
   *)
-    echo "unknown mode '${mode}'; expected rrt, field, field_anchor, or field_collision" >&2
+    echo "unknown mode '${mode}'; expected workspace, rrt, field, field_anchor, or field_collision" >&2
     exit 2
     ;;
 esac

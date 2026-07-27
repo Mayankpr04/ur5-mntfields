@@ -18,6 +18,7 @@ def generate_launch_description():
     controllers_cfg = PathJoinSubstitution([pkg_share, "config", "gz_controllers.yaml"])
     sim_launch_rviz = LaunchConfiguration("sim_launch_rviz")
     clearance_backend = LaunchConfiguration("clearance_backend")
+    field_space_backend = LaunchConfiguration("field_space_backend")
     output_dir = LaunchConfiguration("output_dir")
 
     robot_description = Command(
@@ -108,6 +109,7 @@ def generate_launch_description():
         parameters=[scene_cfg, startup_cfg, {
             "use_sim_time": True,
             "clearance_backend": clearance_backend,
+            "field_space_backend": field_space_backend,
             "output_dir": output_dir,
             "require_fresh_output_dir": True,
         }],
@@ -151,6 +153,11 @@ def generate_launch_description():
                 "clearance_backend",
                 default_value="original",
                 description="Clearance backend for sampling/planning: original or sdf",
+            ),
+            DeclareLaunchArgument(
+                "field_space_backend",
+                default_value="cspace",
+                description="Neural field coordinates: cspace or workspace",
             ),
             gz_sim,
             robot_state_publisher,

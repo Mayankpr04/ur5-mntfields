@@ -157,23 +157,50 @@ class SparseVoxelMap:
         # must win over free rays independent of pixel iteration order, while
         # ray-observed free space must clear stale occupied voxels left by
         # depth noise or earlier viewpoints.
-        endpoint_keys: set[tuple[int, int, int]] = set()
-        free_keys: set[tuple[int, int, int]] = set()
-        for point in points:
-            if not np.all(np.isfinite(point)) or not self._within_mapping_bounds(point):
-                continue
-            direction = point - origin_xyz
-            dist = float(np.linalg.norm(direction))
-            if dist < 1e-6:
-                continue
-            steps = min(max_free_steps, max(1, int(dist / (self.voxel_size * 0.75))))
-            for step in range(steps):
-                alpha = step / float(steps)
-                ray_point = origin_xyz + alpha * direction
-                if not self._within_mapping_bounds(ray_point):
-                    continue
-                free_keys.add(self._key(ray_point))
-            endpoint_keys.add(self._key(point))
+        finite = np.all(np.isfinite(points), axis=1)
+        if self.roi_min is not None and self.roi_max is not None:
+            bound_lo = self.roi_min - self.approach_envelope_m
+            bound_hi = self.roi_max + self.approach_envelope_m
+            finite &= np.all(points >= bound_lo[None, :], axis=1)
+            finite &= np.all(points <= bound_hi[None, :], axis=1)
+        points = points[finite]
+        directions = points - origin_xyz[None, :]
+        distances = np.linalg.norm(directions, axis=1)
+        valid = distances >= 1.0e-6
+        points = points[valid]
+        directions = directions[valid]
+        distances = distances[valid]
+        if not len(points):
+            return
+
+        endpoint_array = np.floor(points / self.voxel_size).astype(np.int64)
+        endpoint_keys = {
+            tuple(int(value) for value in row)
+            for row in np.unique(endpoint_array, axis=0)
+        }
+
+        # Ray marching used to execute roughly 100,000 Python set insertions
+        # per depth frame. Generate the same step/steps samples as one bounded
+        # NumPy operation, then deduplicate voxel keys in native code.
+        step_counts = np.clip(
+            (distances / (self.voxel_size * 0.75)).astype(np.int64),
+            1,
+            max(1, int(max_free_steps)),
+        )
+        width = int(np.max(step_counts))
+        step_index = np.arange(width, dtype=np.int64)[None, :]
+        active = step_index < step_counts[:, None]
+        alpha = step_index.astype(np.float64) / step_counts[:, None].astype(np.float64)
+        ray_points = origin_xyz[None, None, :] + alpha[:, :, None] * directions[:, None, :]
+        if self.roi_min is not None and self.roi_max is not None:
+            ray_in_bounds = np.all(ray_points >= bound_lo[None, None, :], axis=2)
+            ray_in_bounds &= np.all(ray_points <= bound_hi[None, None, :], axis=2)
+            active &= ray_in_bounds
+        ray_keys = np.floor(ray_points[active] / self.voxel_size).astype(np.int64)
+        free_keys = {
+            tuple(int(value) for value in row)
+            for row in np.unique(ray_keys, axis=0)
+        }
 
         free_keys.difference_update(endpoint_keys)
         self.occupied.difference_update(free_keys)
@@ -272,6 +299,13 @@ class SparseVoxelMap:
         if not self.occupied:
             return np.zeros((0, 3), dtype=np.float32)
         pts = [self._center(key) for key in sorted(self.occupied)]
+        return np.asarray(pts, dtype=np.float32)
+
+    def free_points(self) -> np.ndarray:
+        """Return centers of voxels that have direct free-space evidence."""
+        if not self.free:
+            return np.zeros((0, 3), dtype=np.float32)
+        pts = [self._center(key) for key in sorted(self.free)]
         return np.asarray(pts, dtype=np.float32)
 
     def frontier_clusters(self) -> list[FrontierCluster]:

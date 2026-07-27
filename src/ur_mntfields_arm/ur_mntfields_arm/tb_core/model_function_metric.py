@@ -30,11 +30,20 @@ def factorized_arrival_time(tau: Tensor, pair_coords: Tensor, dim: int) -> Tenso
 
 
 class Function:
-    def __init__(self, path: str, device: str, network, dim: int):
+    def __init__(
+        self,
+        path: str,
+        device: str,
+        network,
+        dim: int,
+        *,
+        factorized_arrival_time: bool = True,
+    ):
         self.path = path
         self.device = device
         self.network = network
         self.dim = dim
+        self.factorized_arrival_time = bool(factorized_arrival_time)
         self.total_train_loss = []
         self.total_val_loss = []
         self.alpha = 1.025
@@ -64,7 +73,9 @@ class Function:
         )[0]
 
     def arrival_time(self, tau: Tensor, pair_coords: Tensor) -> Tensor:
-        return factorized_arrival_time(tau, pair_coords, self.dim)
+        if self.factorized_arrival_time:
+            return factorized_arrival_time(tau, pair_coords, self.dim)
+        return tau
 
     def _arrival_with_gradient(self, Xp: Tensor, create_graph: bool = True) -> tuple[Tensor, Tensor, Tensor, Tensor]:
         tau, _w, mapped_coords = self.network.out(Xp)

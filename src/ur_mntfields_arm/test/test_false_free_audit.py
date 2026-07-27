@@ -33,6 +33,9 @@ class _Logger:
     def info(self, _message):
         pass
 
+    def warn(self, _message):
+        pass
+
 
 def test_camera_pose_lookup_uses_depth_exposure_timestamp():
     node = object.__new__(ArmMNTFieldsExplorer)
@@ -64,7 +67,24 @@ def test_depth_mapping_uses_nearest_timestamped_joint_state_with_tolerance():
     assert missing is None
 
 
-def test_base_link_mapping_reconstructs_camera_pose_from_timestamped_joints():
+def test_base_link_mapping_prefers_timestamped_camera_tf():
+    node = object.__new__(ArmMNTFieldsExplorer)
+    node.base_frame = "base_link"
+    node.mapping_pose_source_logged = False
+    node.get_logger = lambda: _Logger()
+    tf_pose = np.eye(4)
+    tf_pose[:3, 3] = [0.7, 0.2, 0.5]
+    node._lookup_camera_pose = lambda _stamp: tf_pose.copy()
+
+    pose = node._camera_pose_at_exposure(
+        TimeMsg(sec=4), np.asarray([0.4, 0.3, 0.2, 0.0, 0.0, 0.0])
+    )
+
+    np.testing.assert_allclose(pose, tf_pose)
+    assert node.mapping_pose_source_logged
+
+
+def test_base_link_mapping_falls_back_to_timestamped_joint_fk():
     node = object.__new__(ArmMNTFieldsExplorer)
     node.base_frame = "base_link"
     node.kinematics = _PoseKinematics()
@@ -72,9 +92,7 @@ def test_base_link_mapping_reconstructs_camera_pose_from_timestamped_joints():
     node.camera_in_tool[:3, 3] = [0.0, -0.08, 0.02]
     node.mapping_pose_source_logged = False
     node.get_logger = lambda: _Logger()
-    node._lookup_camera_pose = lambda _stamp: (_ for _ in ()).throw(
-        AssertionError("dynamic TF must not be used for base_link mapping")
-    )
+    node._lookup_camera_pose = lambda _stamp: None
 
     pose = node._camera_pose_at_exposure(
         TimeMsg(sec=4), np.asarray([0.4, 0.3, 0.2, 0.0, 0.0, 0.0])

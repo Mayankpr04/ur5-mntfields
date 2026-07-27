@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from collections import deque
+from concurrent.futures import ThreadPoolExecutor
 import json
 from pathlib import Path as FsPath
 import threading
@@ -53,6 +54,18 @@ from ur_mntfields_arm.online_training import (
 from ur_mntfields_arm.planner import ArmFieldPlanner, JointSpaceRRTConnectPlanner
 from ur_mntfields_arm.ur5_kinematics import JOINT_NAMES, UR5Kinematics, ViewGoal, _transform, look_at_rotation
 from ur_mntfields_arm.voxel_map import SparseVoxelMap
+from ur_mntfields_arm.workspace_field_model import WorkspaceFieldModel
+from ur_mntfields_arm.workspace_planner import WorkspaceFieldPlanner
+from ur_mntfields_arm.workspace_training import (
+    SPEED_COLUMN as WORKSPACE_SPEED_COLUMN,
+    UNSAFE_COLUMN as WORKSPACE_UNSAFE_COLUMN,
+    XYZ_SLICE as WORKSPACE_XYZ_SLICE,
+    depth_contact_workspace_pairs,
+    denormalize_workspace_xyz,
+    normalize_workspace_xyz,
+    workspace_bounds,
+    WorkspaceCertificationMetrics,
+)
 
 
 def _transform_to_matrix(tf_msg) -> np.ndarray:
@@ -129,6 +142,18 @@ class ArmMNTFieldsExplorer(Node):
         self.declare_parameter("robot_self_filter_tool_radius_m", 0.08)
         self.declare_parameter("robot_self_filter_mount_radius_m", 0.07)
         self.declare_parameter("clearance_backend", "original")
+        self.declare_parameter("field_space_backend", "cspace")
+        self.declare_parameter("workspace_camera_radius_m", 0.03)
+        self.declare_parameter("workspace_planning_clearance_m", 0.02)
+        self.declare_parameter("workspace_coverage_radius", 0.04)
+        self.declare_parameter("workspace_approach_envelope_m", 0.75)
+        self.declare_parameter("workspace_rollout_candidates", 32)
+        self.declare_parameter("workspace_rollout_ik_candidates", 12)
+        self.declare_parameter("workspace_rollout_max_detour_m", 0.32)
+        self.declare_parameter("workspace_rollout_ik_workers", 1)
+        self.declare_parameter("workspace_mapping_train_steps", 80)
+        self.declare_parameter("workspace_stratified_free_samples_per_ray", 4)
+        self.declare_parameter("workspace_training_max_rays", 24000)
         # Sampling and view ranking may use the fast voxel SDF while execution
         # continues to use the exact point-cloud checker.
         self.declare_parameter("sampling_clearance_backend", "")
@@ -272,7 +297,7 @@ class ArmMNTFieldsExplorer(Node):
         self.declare_parameter("online_final_certification_s", 660.0)
         self.declare_parameter("online_min_early_stop_s", 300.0)
         self.declare_parameter("online_map_freeze_s", 90.0)
-        self.declare_parameter("online_map_freeze_min_coverage", 0.90)
+        self.declare_parameter("online_map_freeze_min_coverage", 0.80)
         self.declare_parameter("goal_tool_orientation_yaw_offsets_rad", [0.0, 1.5708, -1.5708, 3.1416])
         self.declare_parameter("goal_tool_orientation_pitch_offsets_rad", [0.0, 0.7854, -0.7854, 1.5708, -1.5708])
         self.declare_parameter("goal_tool_orientation_roll_offsets_rad", [0.0, 1.5708, -1.5708, 3.1416])
@@ -354,6 +379,42 @@ class ArmMNTFieldsExplorer(Node):
             max(0.0, float(self.get_parameter("robot_self_filter_mount_radius_m").value))
         )
         self.clearance_backend = str(self.get_parameter("clearance_backend").value).strip().lower()
+        self.field_space_backend = str(self.get_parameter("field_space_backend").value).strip().lower()
+        if self.field_space_backend not in {"cspace", "workspace"}:
+            raise ValueError("field_space_backend must be 'cspace' or 'workspace'")
+        self.workspace_camera_radius_m = max(
+            0.0, float(self.get_parameter("workspace_camera_radius_m").value)
+        )
+        self.workspace_planning_clearance_m = max(
+            0.0, float(self.get_parameter("workspace_planning_clearance_m").value)
+        )
+        self.workspace_coverage_radius = float(np.clip(
+            float(self.get_parameter("workspace_coverage_radius").value), 0.0, 0.08
+        ))
+        self.workspace_approach_envelope_m = max(
+            0.0, float(self.get_parameter("workspace_approach_envelope_m").value)
+        )
+        self.workspace_rollout_candidates = max(
+            1, int(self.get_parameter("workspace_rollout_candidates").value)
+        )
+        self.workspace_rollout_ik_candidates = max(
+            1, int(self.get_parameter("workspace_rollout_ik_candidates").value)
+        )
+        self.workspace_rollout_max_detour_m = max(
+            0.02, float(self.get_parameter("workspace_rollout_max_detour_m").value)
+        )
+        self.workspace_rollout_ik_workers = max(
+            1, int(self.get_parameter("workspace_rollout_ik_workers").value)
+        )
+        self.workspace_mapping_train_steps = max(
+            1, int(self.get_parameter("workspace_mapping_train_steps").value)
+        )
+        self.workspace_stratified_free_samples_per_ray = max(
+            1, int(self.get_parameter("workspace_stratified_free_samples_per_ray").value)
+        )
+        self.workspace_training_max_rays = max(
+            256, int(self.get_parameter("workspace_training_max_rays").value)
+        )
         configured_sampling_backend = str(
             self.get_parameter("sampling_clearance_backend").value
         ).strip().lower()
@@ -645,7 +706,10 @@ class ArmMNTFieldsExplorer(Node):
         self.local_frontier_recent_steps = int(self.get_parameter("local_frontier_recent_steps").value)
 
         self.kinematics = UR5Kinematics(str(self.get_parameter("ur_type").value))
-        self.voxel_map = SparseVoxelMap(float(self.get_parameter("voxel_size_m").value))
+        self.voxel_map = SparseVoxelMap(
+            float(self.get_parameter("voxel_size_m").value),
+            approach_envelope_m=self.workspace_approach_envelope_m,
+        )
         self.mapping_joint_sync_tolerance_s = max(
             0.01, float(self.get_parameter("mapping_joint_sync_tolerance_s").value)
         )
@@ -654,25 +718,33 @@ class ArmMNTFieldsExplorer(Node):
             float(self.get_parameter("frontier_visit_radius_m").value),
             int(self.get_parameter("max_frontier_failures").value),
         )
-        self.field_model = ArmFieldModel(
-            str(self.output_dir / "model"),
-            replay_capacity=self.replay_buffer_capacity,
-            minibatch_size=self.train_minibatch_size,
-            gradient_accumulation_steps=self.train_gradient_accumulation_steps,
-            replay_ratio=self.train_replay_ratio,
-            priority_ratio=self.hard_example_train_ratio,
-            td_loss_weight=self.field_td_loss_weight,
-            speed_loss_weight=self.field_speed_loss_weight,
-            log_speed_loss_weight=self.field_log_speed_loss_weight,
-            direct_speed_loss_weight=self.field_direct_speed_loss_weight,
-            normal_loss_weight=self.field_normal_loss_weight,
-            normal_cos_loss_weight=self.field_normal_cos_loss_weight,
-            near_obstacle_loss_weight=self.field_near_obstacle_loss_weight,
-            low_speed_threshold=self.field_low_speed_threshold,
-            low_speed_pred_max=self.field_low_speed_pred_max,
-            low_speed_penalty_weight=self.field_low_speed_penalty_weight,
-            effective_speed_floor=self.field_effective_speed_floor,
-        )
+        if self.field_space_backend == "workspace":
+            self.field_model = WorkspaceFieldModel(
+                str(self.output_dir / "model"),
+                replay_capacity=self.replay_buffer_capacity,
+                minibatch_size=self.train_minibatch_size,
+                td_loss_weight=self.field_td_loss_weight,
+            )
+        else:
+            self.field_model = ArmFieldModel(
+                str(self.output_dir / "model"),
+                replay_capacity=self.replay_buffer_capacity,
+                minibatch_size=self.train_minibatch_size,
+                gradient_accumulation_steps=self.train_gradient_accumulation_steps,
+                replay_ratio=self.train_replay_ratio,
+                priority_ratio=self.hard_example_train_ratio,
+                td_loss_weight=self.field_td_loss_weight,
+                speed_loss_weight=self.field_speed_loss_weight,
+                log_speed_loss_weight=self.field_log_speed_loss_weight,
+                direct_speed_loss_weight=self.field_direct_speed_loss_weight,
+                normal_loss_weight=self.field_normal_loss_weight,
+                normal_cos_loss_weight=self.field_normal_cos_loss_weight,
+                near_obstacle_loss_weight=self.field_near_obstacle_loss_weight,
+                low_speed_threshold=self.field_low_speed_threshold,
+                low_speed_pred_max=self.field_low_speed_pred_max,
+                low_speed_penalty_weight=self.field_low_speed_penalty_weight,
+                effective_speed_floor=self.field_effective_speed_floor,
+            )
         self.online_budget = OnlineTrainingBudget()
         self.goal_selector = ViewGoalSelector(
             self.kinematics,
@@ -699,7 +771,10 @@ class ArmMNTFieldsExplorer(Node):
             self_occlusion_mount_radius_m=self.robot_self_filter_mount_radius_m,
         )
         self.rng = np.random.default_rng(7)
-        self.planner = ArmFieldPlanner(self.field_model, self.kinematics)
+        self.planner = (
+            None if self.field_space_backend == "workspace"
+            else ArmFieldPlanner(self.field_model, self.kinematics)
+        )
         self.exec_planner = JointSpaceRRTConnectPlanner(self.kinematics, rng=self.rng)
         self.robot_self_filter_checker = UR5PointCloudCollisionChecker(
             self.kinematics,
@@ -806,13 +881,28 @@ class ArmMNTFieldsExplorer(Node):
             f"replay_capacity={self.field_model.replay_capacity}, minibatch_size={self.field_model.minibatch_size}, "
             f"effective_batch_size={self.field_model.effective_minibatch_size}"
         )
+        if self.field_space_backend == "workspace":
+            self.get_logger().info(
+                "Workspace field configuration: "
+                f"approach_envelope_m={self.workspace_approach_envelope_m:.2f} "
+                f"mapping_train_steps={self.workspace_mapping_train_steps} "
+                f"stratified_free_samples_per_ray={self.workspace_stratified_free_samples_per_ray} "
+                f"training_max_rays={self.workspace_training_max_rays} "
+                f"map_freeze_min_coverage={self.online_map_freeze_min_coverage:.3f} "
+                f"coverage_radius={self.workspace_coverage_radius:.3f}"
+            )
         self.get_logger().info(
             f"Sampler collision device: {self.robot_self_filter_checker.device}"
         )
-        self.get_logger().info(
-            "Training state is 6-DoF joint space: q = "
-            f"{', '.join(JOINT_NAMES)}"
-        )
+        if self.field_space_backend == "workspace":
+            self.get_logger().info(
+                "Training state is camera-center workspace XYZ; joint IK is used only to lift planned paths"
+            )
+        else:
+            self.get_logger().info(
+                "Training state is 6-DoF joint space: q = "
+                f"{', '.join(JOINT_NAMES)}"
+            )
     def _startup_pose_is_ready(self) -> bool:
         if not self.enable_startup_pose_gate:
             return True
@@ -1092,6 +1182,25 @@ class ArmMNTFieldsExplorer(Node):
         self.network_initialized_wall_time = time.monotonic()
         self.online_budget.start(now=self.network_initialized_wall_time)
         self.field_model.state_replay.set_map_version(self.voxel_map.map_version)
+        if self.field_space_backend == "workspace":
+            bounds = workspace_bounds(self.voxel_map)
+            self.field_model.set_xyz_bounds(bounds)
+            roi_focus = (
+                0.5 * (self.frontier_roi_min + self.frontier_roi_max)
+                if self.frontier_roi_min is not None and self.frontier_roi_max is not None
+                else 0.5 * (bounds[0] + bounds[1])
+            )
+            self.planner = WorkspaceFieldPlanner(
+                self.field_model,
+                self.kinematics,
+                self.camera_in_tool,
+                roi_focus_xyz=roi_focus,
+                clearance_margin_m=self.workspace_planning_clearance_m,
+                rollout_candidate_count=self.workspace_rollout_candidates,
+                rollout_ik_candidate_count=self.workspace_rollout_ik_candidates,
+                rollout_max_detour_m=self.workspace_rollout_max_detour_m,
+                rollout_ik_workers=self.workspace_rollout_ik_workers,
+            )
         self.get_logger().info(
             "Network initialization complete: "
             f"roi_source={self.frontier_roi_source}, occupied_points={len(occupied_points)}, "
@@ -1143,6 +1252,25 @@ class ArmMNTFieldsExplorer(Node):
         metadata["certification_passed"] = bool(enough_training)
         metadata["mapping_frozen"] = bool(self.mapping_frozen)
         metadata["roi_coverage"] = dict(self.last_roi_coverage)
+        metadata["coordinate_space"] = (
+            "workspace_xyz" if self.field_space_backend == "workspace" else "cspace"
+        )
+        if self.field_space_backend == "workspace":
+            metadata.update({
+                "base_voxel_resolution_m": float(self.voxel_map.voxel_size),
+                "workspace_sampling": "depth_ray_closest_surface_contacts",
+                "stratified_free_samples_per_ray": int(
+                    self.workspace_stratified_free_samples_per_ray
+                ),
+                "training_max_rays": int(self.workspace_training_max_rays),
+                "surface_offset_bands_m": [0.005, 0.010, 0.020, 0.030, 0.050, 0.100],
+                "camera_inflation_radius_m": float(self.workspace_camera_radius_m),
+                "approach_envelope_m": float(self.workspace_approach_envelope_m),
+                "coverage_radius": float(self.field_model.coverage_radius),
+                "xyz_normalization_bounds": None if self.field_model.xyz_bounds is None else [
+                    self.field_model.xyz_bounds[0].tolist(), self.field_model.xyz_bounds[1].tolist()
+                ],
+            })
         metadata["certification_metrics"] = (
             None if self.last_certification_metrics is None
             else self.last_certification_metrics.__dict__
@@ -1287,25 +1415,32 @@ class ArmMNTFieldsExplorer(Node):
     def _camera_pose_at_exposure(
         self, stamp, q_at_exposure: np.ndarray
     ) -> np.ndarray | None:
-        """Reconstruct the optical pose without waiting for delayed dynamic TF.
+        """Return the optical pose corresponding to the depth exposure.
 
-        The explorer normally maps in ``base_link``. Its timestamp-matched
-        joint state is the authoritative robot pose and uses the same FK and
-        calibrated tool-to-optical transform as view planning. Historical TF
-        remains the fallback for deployments that request another map frame.
+        Exact timestamped TF is the primary source because it is also what the
+        synthetic raycaster uses. Joint-state FK remains a fallback for real
+        sensors whose depth timestamp can briefly lead the dynamic TF buffer.
         """
+        camera_pose = self._lookup_camera_pose(stamp)
+        if camera_pose is not None:
+            if not self.mapping_pose_source_logged:
+                self.get_logger().info(
+                    "Depth mapping camera poses use timestamp-aligned TF."
+                )
+                self.mapping_pose_source_logged = True
+            return camera_pose
         if self.base_frame == "base_link":
             tool_pose = self.kinematics.fk(
                 np.asarray(q_at_exposure, dtype=np.float64).reshape(6)
             )
             if not self.mapping_pose_source_logged:
-                self.get_logger().info(
-                    "Depth mapping camera poses use timestamp-matched joint-state FK "
-                    "(base_link frame); delayed dynamic TF will not drop moving frames."
+                self.get_logger().warn(
+                    "Timestamped camera TF is unavailable; depth mapping is falling "
+                    "back to timestamp-matched joint-state FK."
                 )
                 self.mapping_pose_source_logged = True
             return self.kinematics.tool_to_camera_pose(tool_pose, self.camera_in_tool)
-        return self._lookup_camera_pose(stamp)
+        return None
 
     def _depth_cb(self, depth_msg: Image):
         callback_t0 = time.perf_counter()
@@ -1362,6 +1497,10 @@ class ArmMNTFieldsExplorer(Node):
                     update_version=False,
                 )
             self.voxel_map.update_map_version()
+            if self.field_space_backend == "workspace":
+                self.field_model.add_depth_observation(
+                    camera_pose[:3, 3], points, self.voxel_map.map_version
+                )
         self.field_model.state_replay.set_map_version(self.voxel_map.map_version)
         occupied_points = self.voxel_map.occupied_points()
         self._maybe_initialize_frontier_roi(occupied_points)
@@ -1426,7 +1565,22 @@ class ArmMNTFieldsExplorer(Node):
             elapsed >= self.online_final_certification_s and not self.final_certification_attempted
         )
         if certification_due or final_certification_due:
+            # A certification timer can fire immediately after a new depth
+            # frame increments the map version. Refresh the workspace labels
+            # and optimizer before auditing or saving a partial checkpoint so
+            # the final artifact never has an empty current-version replay.
+            if (
+                self.field_space_backend == "workspace"
+                and self.field_model.pair_replay.current_map_version
+                != self.voxel_map.map_version
+            ):
+                self._run_workspace_training_cycle(self.workspace_mapping_train_steps)
             coverage = self._roi_coverage_stats(checker)
+            # Certification can run before the ordinary end-of-callback
+            # coverage logger.  Persist the freshly computed value so a
+            # partial checkpoint describes the map that was actually saved,
+            # rather than the last periodically logged snapshot.
+            self.last_roi_coverage = coverage
             mapping_ready = (
                 self.mapping_frozen
                 and float(coverage.get("coverage", 0.0)) >= self.online_map_freeze_min_coverage
@@ -1590,7 +1744,14 @@ class ArmMNTFieldsExplorer(Node):
             and self.first_certification_attempted
             and not bool(self.last_certification_metrics and self.last_certification_metrics.passed)
         )
-        mapping_bootstrap_active = not self.mapping_frozen
+        # C-space exact labels are deferred until the final map is frozen.
+        # Workspace depth-ray labels are cheap and map-versioned and therefore
+        # follow Algorithm 1 from the first initialized observation: collect,
+        # update, select the next view, and repeat.
+        mapping_bootstrap_active = (
+            not self.mapping_frozen
+            and self.field_space_backend != "workspace"
+        )
         if focused_recovery:
             active_sample_pairs = 0
             active_recombine_pairs = 0
@@ -1603,10 +1764,9 @@ class ArmMNTFieldsExplorer(Node):
                 and (self.training_frame_idx - 1) % active_train_every_n_frames == 0
             )
         )
-        # Sampling and optimization in the depth callback previously starved
-        # depth ingestion and repeatedly trained on an incomplete changing map.
-        # The first phase now belongs exclusively to mapping; training begins
-        # only after the coverage-qualified map has been frozen.
+        # Keep the initial bootstrap exclusive to mapping. After it, workspace
+        # labels can follow map versions while mapping continues; C-space exact
+        # labels still wait for the coverage-qualified frozen map.
         if mapping_bootstrap_active:
             should_train_this_frame = False
             if self.step_idx <= 3 or self.step_idx % 5 == 0:
@@ -1634,6 +1794,16 @@ class ArmMNTFieldsExplorer(Node):
                 )
             else:
                 should_train_this_frame = False
+        if should_train_this_frame and self.field_space_backend == "workspace":
+            workspace_train_steps = (
+                active_train_steps if self.mapping_frozen
+                else min(active_train_steps, self.workspace_mapping_train_steps)
+            )
+            self._run_workspace_training_cycle(workspace_train_steps)
+            # The C-space sampling block below is deliberately bypassed. This
+            # is the compatibility boundary that keeps its working sampler and
+            # 17-column replay unchanged.
+            should_train_this_frame = False
         if should_train_this_frame and (self.train_during_motion or not is_executing):
             sample_t0 = time.perf_counter()
             sampling_checker = checker
@@ -2095,8 +2265,26 @@ class ArmMNTFieldsExplorer(Node):
         ranked_goals = []
         rejected_frontier_ids: set[int] = set()
         if (
+            self.field_space_backend == "workspace"
+            and self.frontier_roi_min is not None
+            and self.frontier_roi_max is not None
+        ):
+            # The legacy finish/evaluation block is bypassed after a workspace
+            # training cycle. Refresh coverage here so NBV policy and cooldown
+            # decisions never use the initial zero-valued status snapshot.
+            self.last_roi_coverage = self._roi_coverage_stats(checker)
+        current_mapping_coverage = float(
+            (self.last_roi_coverage or {}).get("coverage", 0.0)
+        )
+        prefer_reachable_mapping_views = bool(
+            self.field_space_backend == "workspace"
+            and not self.mapping_frozen
+            and current_mapping_coverage >= 0.35
+        )
+        if (
             self.enable_object_roi_nbv
             and self.object_roi_nbv_first
+            and not prefer_reachable_mapping_views
             and self.frontier_roi_min is not None
             and self.frontier_roi_max is not None
             and self.current_joints is not None
@@ -2126,6 +2314,27 @@ class ArmMNTFieldsExplorer(Node):
                 f"rejected_orientation={roi_dbg.get('rejected_orientation', 0)} "
                 f"rejected_self_occlusion={roi_dbg.get('rejected_self_occlusion', 0)} "
                 f"rank_ms={(roi_rank_t1 - roi_rank_t0) * 1e3:.1f}"
+            )
+        # During workspace mapping, reachability-first C-space probes are a
+        # much cheaper and more reliable NBV source than repeatedly running
+        # dozens of nonlinear IK solves for frontier/look-at hypotheses. FK
+        # supplies the actual camera pose and the normal visibility gates still
+        # rank the resulting views. This turns a 30--70 s failed ranking pass
+        # into a bounded lattice evaluation.
+        if (
+            self.field_space_backend == "workspace"
+            and not self.mapping_frozen
+            and not ranked_goals
+        ):
+            recovery_t0 = time.perf_counter()
+            mapping_recovery = self._joint_space_recovery_goals(
+                nbv_checker, info_msg, current_camera_xyz, active_all
+            )
+            ranked_goals.extend(mapping_recovery)
+            self.get_logger().info(
+                f"step={self.step_idx} fast workspace mapping recovery: "
+                f"candidates_returned={len(mapping_recovery)} "
+                f"rank_ms={(time.perf_counter() - recovery_t0) * 1e3:.1f}"
             )
         should_rank_frontiers = (len(ranked_goals) == 0) or self.rank_frontiers_when_roi_available
         if not should_rank_frontiers and (local_frontiers or global_frontiers):
@@ -2262,16 +2471,15 @@ class ArmMNTFieldsExplorer(Node):
                     f"rejected_cooldown={dbg.get('rejected_cooldown', 0)}"
                 )
             recovery_goals = self._filter_viewpoint_cooldown(
-                self._bootstrap_recovery_goals(nbv_checker, info_msg, current_camera_xyz, active_all)
+                self._joint_space_recovery_goals(
+                    nbv_checker, info_msg, current_camera_xyz, active_all
+                )
             )
             if not recovery_goals:
-                # Task-space look-at poses can all fail single-seed IK near
-                # cabinet edges even though useful nearby configurations are
-                # reachable. Fall back to a bounded C-space lattice: FK makes
-                # reachability exact, then the same actual-camera visibility
-                # gates decide whether the view is useful.
+                # Use the slower task-space recovery only if the bounded,
+                # reachability-first joint lattice has no useful view.
                 recovery_goals = self._filter_viewpoint_cooldown(
-                    self._joint_space_recovery_goals(
+                    self._bootstrap_recovery_goals(
                         nbv_checker, info_msg, current_camera_xyz, active_all
                     )
                 )
@@ -2389,7 +2597,11 @@ class ArmMNTFieldsExplorer(Node):
         scene_bbox = self._scene_boxes_bbox()
         if scene_bbox is not None:
             self.frontier_roi_min, self.frontier_roi_max = scene_bbox
-            self.voxel_map.set_roi(self.frontier_roi_min, self.frontier_roi_max, 0.5)
+            self.voxel_map.set_roi(
+                self.frontier_roi_min,
+                self.frontier_roi_max,
+                self.workspace_approach_envelope_m,
+            )
             self.frontier_roi_source = "scene_boxes"
             self.get_logger().info(
                 "Initialized enclosed-space ROI from scene_boxes: "
@@ -2406,7 +2618,11 @@ class ArmMNTFieldsExplorer(Node):
         lo, hi = self._clip_roi_bounds(lo, hi)
         self.frontier_roi_min = lo
         self.frontier_roi_max = hi
-        self.voxel_map.set_roi(self.frontier_roi_min, self.frontier_roi_max, 0.5)
+        self.voxel_map.set_roi(
+            self.frontier_roi_min,
+            self.frontier_roi_max,
+            self.workspace_approach_envelope_m,
+        )
         self.frontier_roi_source = "occupied_points"
         self.get_logger().info(
             "Initialized enclosed-space ROI: "
@@ -3093,9 +3309,308 @@ class ArmMNTFieldsExplorer(Node):
             "added_states": len(mined),
         }
 
+    def _run_workspace_training_cycle(self, train_steps: int) -> None:
+        if self.field_model.xyz_bounds is None:
+            self.field_model.set_xyz_bounds(workspace_bounds(self.voxel_map))
+        self.get_logger().info(
+            f"step={self.step_idx} starting workspace training: "
+            f"map_version={self.voxel_map.map_version} "
+            f"occupied_voxels={len(self.voxel_map.occupied)} "
+            f"observed_free_voxels={len(self.voxel_map.free)} "
+            f"train_steps={max(1, int(train_steps))}"
+        )
+        pair_rows, state_rows, stats = depth_contact_workspace_pairs(
+            self.voxel_map, self.field_model.depth_ray_replay.rows,
+            camera_radius_m=self.workspace_camera_radius_m,
+            clearance_scale_m=0.10,
+            bounds=self.field_model.xyz_bounds,
+            max_rays=self.workspace_training_max_rays,
+            stratified_free_samples_per_ray=(
+                self.workspace_stratified_free_samples_per_ray
+            ),
+        )
+        if not len(pair_rows):
+            self.get_logger().warn(
+                "Workspace training skipped: depth rays did not produce supported contact pairs"
+            )
+            return
+        train_t0 = time.perf_counter()
+        loss = self.field_model.train_step(
+            pair_rows, max(1, int(train_steps)), state_rows=state_rows
+        )
+        train_ms = (time.perf_counter() - train_t0) * 1.0e3
+        # Coverage is an observability gate, not a learned class.  Use every
+        # ray-observed/robot-verified free voxel as direct support instead of
+        # throwing most of it away through replay quotas. Unknown voxels are
+        # still absent and therefore remain fail-closed.
+        observed_free_xyz = self.voxel_map.free_points()
+        if len(observed_free_xyz):
+            bounds = np.asarray(self.field_model.xyz_bounds, dtype=np.float32).reshape(2, 3)
+            inside = np.all(observed_free_xyz >= bounds[0], axis=1) & np.all(
+                observed_free_xyz <= bounds[1], axis=1
+            )
+            observed_free_xyz = observed_free_xyz[inside]
+        if len(observed_free_xyz):
+            self.field_model.set_coverage_support(
+                normalize_workspace_xyz(observed_free_xyz, self.field_model.xyz_bounds),
+                self.workspace_coverage_radius,
+            )
+        self.training_update_count += 1
+        diagnostics = self.field_model.evaluate_replay_diagnostics(
+            self.field_diagnostics_max_rows
+        )
+        sampled_counts = self.field_model.last_train_source_counts
+        sampled_total = max(1, sum(sampled_counts.values()))
+        sampled_shares = "/".join(
+            f"{name}:{count / sampled_total:.2f}"
+            for name, count in sampled_counts.items() if count
+        )
+        self.get_logger().info(
+            f"step={self.step_idx} workspace training complete: "
+            f"depth_rays={int(stats.get('depth_rays', 0))} "
+            f"surface_points={int(stats.get('surface_points', 0))} "
+            f"shell_states={int(stats.get('shell_states', 0))} "
+            f"free_states={int(stats.get('free_states', 0))} "
+            f"states={int(stats.get('states', 0))} pairs={int(stats.get('pairs', 0))} "
+            f"labels_per_s={stats.get('labels_per_second', 0.0):.0f} "
+            f"label_ms={stats.get('ms', 0.0):.1f} train_steps={int(train_steps)} "
+            f"train_ms={train_ms:.1f} loss={-1.0 if loss is None else loss:.5f} "
+            f"replay={self.field_model.replay_size} "
+            f"train_source_shares={sampled_shares or 'none'} "
+            f"free_recall={diagnostics.get('free_state_recall', 0.0):.3f} "
+            f"false_free={diagnostics.get('low_target_overpred_frac', 1.0):.3f} "
+            f"time_speed_mae={diagnostics.get('time_speed_mae', -1.0):.3f} "
+            f"time_false_free={diagnostics.get('time_low_target_overpred_frac', 1.0):.3f}"
+        )
+        last_saved_version = int(getattr(self, "last_workspace_artifact_map_version", -1))
+        save_workspace_artifacts = (
+            self.training_update_count == 1
+            or (
+                self.voxel_map.map_version != last_saved_version
+                and self.step_idx % max(1, self.save_every_n_steps) == 0
+            )
+        )
+        if save_workspace_artifacts:
+            sample_path = self.samples_dir / f"workspace_step_{self.step_idx:06d}.npz"
+            np.savez_compressed(
+                sample_path,
+                workspace_pair_rows=pair_rows,
+                workspace_state_rows=state_rows,
+                depth_ray_rows=self.field_model.depth_ray_replay.rows,
+                map_version=np.asarray([self.voxel_map.map_version], dtype=np.int32),
+                xyz_bounds=np.asarray(self.field_model.xyz_bounds, dtype=np.float32),
+                surface_points=np.asarray([stats.get("surface_points", 0.0)], dtype=np.float32),
+                shell_states=np.asarray([stats.get("shell_states", 0.0)], dtype=np.float32),
+                labels_per_second=np.asarray([stats.get("labels_per_second", 0.0)], dtype=np.float32),
+            )
+            self.voxel_map.save(self.model_artifacts_dir / "voxel_map_latest.npz")
+            self._write_pcd(
+                self.pcd_dir / f"workspace_occupied_{self.step_idx:06d}.pcd",
+                self.voxel_map.occupied_points(),
+            )
+            if self.latest_color is not None:
+                cv2.imwrite(
+                    str(self.images_dir / f"workspace_view_{self.step_idx:06d}.png"),
+                    self.latest_color,
+                )
+            self.last_workspace_artifact_map_version = int(self.voxel_map.map_version)
+            self.get_logger().info(
+                f"Saved workspace artifacts: samples={sample_path} "
+                f"map_version={self.voxel_map.map_version}"
+            )
+        self._save_model_artifacts_if_needed()
+
+    def _run_workspace_certification(
+        self, checker: UR5PointCloudCollisionChecker
+    ) -> WorkspaceCertificationMetrics:
+        cert_t0 = time.perf_counter()
+        self.get_logger().info(
+            "Workspace certification started: "
+            f"requested_routes={self.online_certification_route_count} "
+            "route_batch_size=32 ik_workers=4"
+        )
+        replay = self.field_model.state_replay.valid_rows()
+        if len(replay) < 2:
+            metrics = WorkspaceCertificationMetrics(
+                0, 1.0, 0, 0.0, 0.0, 0.0, False,
+                float("inf"), float("inf"), self.online_certification_route_count, 0,
+            )
+            self.last_certification_metrics = metrics
+            return metrics
+        rng = np.random.default_rng(104729 + self.training_update_count)
+        order = rng.permutation(len(replay))
+        heldout_count = min(len(replay), max(8192, len(replay) // 5))
+        heldout = replay[order[:heldout_count]]
+        self.field_model.calibrate_state_geometry(heldout)
+        _raw, unsafe_probability, conservative = self.field_model.predict_normalized_state_geometry(
+            heldout[:, WORKSPACE_XYZ_SLICE]
+        )
+        low = heldout[:, WORKSPACE_SPEED_COLUMN] <= 0.20
+        false_free = low & (conservative >= 0.20) & (unsafe_probability < 0.10)
+        free = heldout[
+            (heldout[:, WORKSPACE_SPEED_COLUMN] >= 0.50)
+            & (heldout[:, WORKSPACE_UNSAFE_COLUMN] < 0.5)
+        ]
+        free_xyz = denormalize_workspace_xyz(
+            free[:, WORKSPACE_XYZ_SLICE], self.field_model.xyz_bounds
+        ) if len(free) else np.zeros((0, 3), dtype=np.float32)
+        route_requested = int(self.online_certification_route_count)
+        route_attempts = accepted = reached = collision_free = 0
+        direct_times: list[float] = []
+        planning_times: list[float] = []
+        planner = self.planner
+        if isinstance(planner, WorkspaceFieldPlanner) and len(free_xyz) >= 2:
+            pair_index = np.asarray([
+                rng.choice(len(free_xyz), size=2, replace=False)
+                for _ in range(route_requested)
+            ], dtype=np.int64)
+
+            # Free depth-ray states are valid PDE samples, not necessarily
+            # reachable camera poses. Solving 200 unrelated start IK problems
+            # caused certification to spend minutes in restart searches before
+            # emitting its first progress line. Use collision-free joint states
+            # actually observed during this exploration run as route starts.
+            with self.joint_state_history_lock:
+                history = tuple(self.joint_state_history)
+            history_q = [np.asarray(q, dtype=np.float32).reshape(6) for _stamp, q in history]
+            if self.current_joints is not None:
+                history_q.append(np.asarray(self.current_joints, dtype=np.float32).reshape(6))
+            if history_q:
+                observed_q = np.unique(
+                    np.round(np.asarray(history_q, dtype=np.float32), 3), axis=0
+                )
+                observed_clearance = np.asarray(checker.clearance_batch(observed_q))
+                observed_q = observed_q[
+                    observed_clearance >= self.workspace_planning_clearance_m
+                ]
+            else:
+                observed_q = np.zeros((0, 6), dtype=np.float32)
+            if len(observed_q):
+                observed_camera = np.asarray([
+                    self.kinematics.tool_to_camera_pose(
+                        self.kinematics.fk(q), self.camera_in_tool
+                    )[:3, 3]
+                    for q in observed_q
+                ], dtype=np.float32)
+                observed_n = normalize_workspace_xyz(
+                    observed_camera, self.field_model.xyz_bounds
+                )
+                observed_supported = planner._supported_mask(observed_n)
+                observed_q = observed_q[observed_supported]
+                observed_n = observed_n[observed_supported]
+            else:
+                observed_n = np.zeros((0, 3), dtype=np.float32)
+            if len(observed_q):
+                chosen = rng.choice(
+                    len(observed_q), size=route_requested,
+                    replace=route_requested > len(observed_q),
+                )
+                valid_q = observed_q[chosen]
+                valid_start_n = observed_n[chosen]
+                valid_route_index = np.arange(route_requested, dtype=np.int64)
+            else:
+                valid_q = np.zeros((0, 6), dtype=np.float32)
+                valid_start_n = np.zeros((0, 3), dtype=np.float32)
+                valid_route_index = np.zeros((0,), dtype=np.int64)
+            route_attempts = int(len(valid_route_index))
+            self.get_logger().info(
+                "Workspace certification reachable starts prepared: "
+                f"observed_joint_states={len(observed_q)} "
+                f"route_attempts={route_attempts} "
+                f"elapsed_s={time.perf_counter() - cert_t0:.1f}"
+            )
+
+            # One batched state-head/coverage query measures direct-edge
+            # inference without 200 Python/GPU round trips.
+            direct_parts: list[np.ndarray] = []
+            for local_index, route_index in enumerate(valid_route_index):
+                ib = pair_index[int(route_index), 1]
+                a = valid_start_n[local_index]
+                b = free[int(ib), WORKSPACE_XYZ_SLICE]
+                segments = max(1, int(np.ceil(np.linalg.norm(b - a) / planner._normalized_step())))
+                direct_parts.append(np.linspace(a, b, segments + 1, dtype=np.float32))
+            if direct_parts:
+                direct_t0 = time.perf_counter()
+                planner._supported_mask(np.concatenate(direct_parts, axis=0))
+                per_route_ms = (time.perf_counter() - direct_t0) * 1.0e3 / len(direct_parts)
+                direct_times.extend([per_route_ms] * len(direct_parts))
+
+            accepted_paths: list[np.ndarray] = []
+            batch_size = 32
+            for begin in range(0, route_attempts, batch_size):
+                end = min(route_attempts, begin + batch_size)
+                batch_route_index = valid_route_index[begin:end]
+                batch_goals = free_xyz[pair_index[batch_route_index, 1]]
+                batch_paths, batch_ms = planner.plan_batch(
+                    valid_q[begin:end], batch_goals, checker, max_workers=4
+                )
+                planning_times.extend(batch_ms.tolist())
+                for local_index, path in enumerate(batch_paths):
+                    if len(path) < 2:
+                        continue
+                    accepted += 1
+                    accepted_paths.append(path)
+                    route_index = int(batch_route_index[local_index])
+                    goal_index = int(pair_index[route_index, 1])
+                    final_camera = self.kinematics.tool_to_camera_pose(
+                        self.kinematics.fk(path[-1]), self.camera_in_tool
+                    )[:3, 3]
+                    if np.linalg.norm(final_camera - free_xyz[goal_index]) <= 0.04:
+                        reached += 1
+                self.get_logger().info(
+                    "Workspace certification progress: "
+                    f"evaluated={end}/{route_attempts} accepted={accepted} "
+                    f"elapsed_s={time.perf_counter() - cert_t0:.1f}"
+                )
+
+            # Independent dense post-check in one exact-clearance batch.
+            dense_parts: list[np.ndarray] = []
+            dense_slices: list[slice] = []
+            cursor = 0
+            for path in accepted_paths:
+                dense = self._densify_joint_path(path)
+                dense_parts.append(dense)
+                dense_slices.append(slice(cursor, cursor + len(dense)))
+                cursor += len(dense)
+            if dense_parts:
+                clearance = np.asarray(checker.clearance_batch(np.concatenate(dense_parts, axis=0)))
+                collision_free = int(sum(
+                    np.all(clearance[part] >= self.workspace_planning_clearance_m)
+                    for part in dense_slices
+                ))
+        metrics = WorkspaceCertificationMetrics(
+            low_clearance_states=int(np.count_nonzero(low)),
+            low_clearance_false_free_rate=float(np.mean(false_free[low])) if np.any(low) else 1.0,
+            route_attempts=route_attempts,
+            route_acceptance_rate=float(accepted) / max(1, route_attempts),
+            accepted_goal_reach_rate=float(reached) / max(1, accepted),
+            accepted_collision_free_rate=float(collision_free) / max(1, accepted),
+            scene_version_match=(self.field_model.state_replay.current_map_version == self.voxel_map.map_version),
+            direct_edge_median_ms=float(np.median(direct_times)) if direct_times else float("inf"),
+            planning_p95_ms=float(np.quantile(planning_times, 0.95)) if planning_times else float("inf"),
+            route_requested=route_requested,
+            route_free_states=int(len(free)),
+        )
+        self.last_certification_metrics = metrics
+        self.field_model.certification_passed = metrics.passed
+        self.get_logger().info(
+            "Workspace certification: "
+            f"passed={metrics.passed} low_false_free={metrics.low_clearance_false_free_rate:.3f} "
+            f"low_states={metrics.low_clearance_states} acceptance={metrics.route_acceptance_rate:.3f} "
+            f"routes={metrics.route_attempts}/{metrics.route_requested} "
+            f"reach={metrics.accepted_goal_reach_rate:.3f} "
+            f"collision_free={metrics.accepted_collision_free_rate:.3f} "
+            f"direct_median_ms={metrics.direct_edge_median_ms:.1f} "
+            f"plan_p95_ms={metrics.planning_p95_ms:.1f} "
+            f"cert_ms={(time.perf_counter() - cert_t0) * 1.0e3:.1f}"
+        )
+        return metrics
+
     def _run_balanced_certification(
         self, checker: UR5PointCloudCollisionChecker
     ) -> CertificationMetrics:
+        if self.field_space_backend == "workspace":
+            return self._run_workspace_certification(checker)
         cert_t0 = time.perf_counter()
         fresh_parts: list[np.ndarray] = []
         low_count = 0
@@ -3227,11 +3742,18 @@ class ArmMNTFieldsExplorer(Node):
     def _adaptive_training_ready(self) -> bool:
         if not self.adaptive_training_enabled:
             return False
+        # Readiness diagnostics can look healthy after only a handful of
+        # optimizer cycles.  Do not enter the reduced field-ready schedule
+        # before the checkpoint minimums that certification itself requires.
+        if (
+            self.field_model.total_epochs_trained < self.field_eval_min_train_steps
+            or self.field_model.replay_size < self.field_eval_min_replay_pairs
+        ):
+            return False
         if not self.state_readiness_gate_enabled:
             return bool(
-                self.field_model.total_epochs_trained >= self.field_eval_min_train_steps
-                and self.field_model.replay_size >= self.field_eval_min_replay_pairs
-                and float(self.last_field_eval.get("success_ratio", 0.0)) >= self.field_eval_success_ratio_threshold
+                float(self.last_field_eval.get("success_ratio", 0.0))
+                >= self.field_eval_success_ratio_threshold
             )
         ok, _reason = self._state_readiness_gate_passed()
         return bool(ok)
@@ -3686,6 +4208,19 @@ class ArmMNTFieldsExplorer(Node):
             target = np.asarray(target, dtype=np.float64).reshape(3)
             if not any(np.linalg.norm(target - prior) < 0.03 for prior in unique_targets):
                 unique_targets.append(target)
+        unknown_centers = np.zeros((0, 3), dtype=np.float64)
+        roi_center = None
+        if self.frontier_roi_min is not None and self.frontier_roi_max is not None:
+            roi_center = 0.5 * (
+                np.asarray(self.frontier_roi_min, dtype=np.float64)
+                + np.asarray(self.frontier_roi_max, dtype=np.float64)
+            )
+            unknown_centers = self.goal_selector._roi_unknown_centers(
+                self.frontier_roi_min,
+                self.frontier_roi_max,
+                checker,
+                max_points=128,
+            )
 
         deltas: list[np.ndarray] = []
         for axis, magnitudes in (
@@ -3766,17 +4301,32 @@ class ArmMNTFieldsExplorer(Node):
                 stats["rejected_self_occlusion"] += 1
                 continue
 
-            visible_frontiers = 0
-            for rec in active_frontiers:
-                if self.goal_selector._project_to_image(
-                    cam_pose, rec.centroid.astype(np.float64), camera_info
-                ) is not None:
-                    visible_frontiers += 1
-            local_coverage = float(visible_frontiers) / float(max(1, len(active_frontiers)))
+            if roi_center is not None and len(unknown_centers):
+                gain_metrics = self.goal_selector._roi_view_metrics(
+                    cam_pose,
+                    cam_pos,
+                    roi_center,
+                    unknown_centers,
+                    checker,
+                    camera_info,
+                )
+                visible_unknown = int(gain_metrics.get("visible_unknown", 0.0))
+                local_coverage = float(gain_metrics.get("unknown_gain", 0.0))
+            else:
+                visible_unknown = 0
+                for rec in active_frontiers:
+                    if self.goal_selector._project_to_image(
+                        cam_pose, rec.centroid.astype(np.float64), camera_info
+                    ) is not None:
+                        visible_unknown += 1
+                local_coverage = float(visible_unknown) / float(max(1, len(active_frontiers)))
+            if len(unknown_centers) and visible_unknown <= 0:
+                stats["rejected_visibility"] += 1
+                continue
             score = (
                 0.65 * best_visibility
                 + 0.35 * best_alignment
-                + 0.30 * local_coverage
+                + 0.80 * local_coverage
                 + 0.25 * min(clearance, 0.25)
                 - 0.20 * move_cost
             )
@@ -3799,7 +4349,7 @@ class ArmMNTFieldsExplorer(Node):
                     pose_kind="joint_recovery",
                     visibility_score=float(best_visibility),
                     local_coverage=float(local_coverage),
-                    gain_score=float(visible_frontiers),
+                    gain_score=float(visible_unknown),
                     move_cost=move_cost,
                     clearance=clearance,
                 )
@@ -3858,6 +4408,29 @@ class ArmMNTFieldsExplorer(Node):
                 f"radius_m={self.viewpoint_cooldown_radius_m:.2f} steps={self.viewpoint_cooldown_steps}"
             )
         if not out and goals:
+            coverage = float((self.last_roi_coverage or {}).get("coverage", 0.0))
+            if not self.mapping_frozen and coverage < self.online_map_freeze_min_coverage:
+                # A strict cooldown is useful after coverage, but it previously
+                # deadlocked mapping with every recovery view rejected and more
+                # than half of the ROI still unknown.  Select the candidate
+                # farthest from all recent views so mapping continues without
+                # immediately reverting to a two-view oscillation.
+                if self.recent_viewpoints:
+                    def novelty(goal: ViewGoal) -> float:
+                        xyz = np.asarray(goal.camera_pose[:3, 3], dtype=np.float64)
+                        return min(
+                            float(np.linalg.norm(xyz - np.asarray(previous, dtype=np.float64)))
+                            for _step, previous in self.recent_viewpoints
+                        )
+                    selected = max(goals, key=novelty)
+                else:
+                    selected = goals[0]
+                self.get_logger().warn(
+                    f"step={self.step_idx} overriding exhausted viewpoint cooldown while "
+                    f"ROI coverage is incomplete: coverage={coverage:.3f}/"
+                    f"{self.online_map_freeze_min_coverage:.3f}"
+                )
+                return [selected]
             self.get_logger().info(
                 f"step={self.step_idx} viewpoint cooldown covered all candidates; "
                 "keeping them rejected to prevent two-view oscillation."
@@ -3908,12 +4481,46 @@ class ArmMNTFieldsExplorer(Node):
             )
             try:
                 plan_t0 = time.perf_counter()
-                # The field is intentionally untrained during the mapping-only
-                # bootstrap. Use the exact geometric planner for NBV motion;
-                # learned-only execution begins only after training and
-                # certification, never to acquire its own training map.
-                planner_mode = "rrt_connect" if not self.mapping_frozen else self.execution_planner
-                if planner_mode == "field":
+                # Workspace mapping trains from the first initialized frame.
+                # Use that partial field for NBV motion as soon as it has both
+                # optimizer updates and observed-free coverage, retaining RRT
+                # as the configured fallback and exact full-arm validation.
+                workspace_field_ready = bool(
+                    self.field_space_backend == "workspace"
+                    and self.field_model.total_epochs_trained > 0
+                    and self.field_model.coverage_tree is not None
+                )
+                planner_mode = (
+                    self.execution_planner
+                    if self.mapping_frozen or workspace_field_ready
+                    else "rrt_connect"
+                )
+                if (
+                    self.field_space_backend == "workspace"
+                    and planner_mode in {"field", "field_then_rrt", "field_rrt", "field_fallback"}
+                ):
+                    self.last_plan = self.planner.plan(
+                        self.current_joints,
+                        goal.camera_pose[:3, 3],
+                        checker,
+                        q_goal=goal.q_goal,
+                    )
+                    planner_name = "workspace_field"
+                    if (
+                        (self.last_plan is None or len(self.last_plan) == 0)
+                        and planner_mode in {"field_then_rrt", "field_rrt", "field_fallback"}
+                    ):
+                        self.last_plan = self.exec_planner.plan(
+                            checker,
+                            self.current_joints,
+                            goal.q_goal,
+                            step_size_q=self.step_size_q,
+                            max_iters=self.rrt_max_iters,
+                            goal_bias=self.rrt_goal_bias,
+                            clearance_margin_m=self.trajectory_collision_margin_m,
+                        )
+                        planner_name = "rrt_connect"
+                elif planner_mode == "field":
                     if self.collision_aware_field_rollout:
                         self.last_plan = self.planner.plan_collision_aware(
                             checker,
@@ -4071,9 +4678,19 @@ class ArmMNTFieldsExplorer(Node):
                     )
             self._write_status()
             return True
-        self.defer_training_until_motion = True
-        self.defer_training_q = np.asarray(self.current_joints, dtype=np.float64).copy()
-        self.defer_training_publish_time = self.last_trajectory_publish_wall_time
+        # A failed NBV search must not permanently stop workspace learning.
+        # Its replay is rebuilt from the accumulated, versioned depth rays and
+        # remains useful while the robot is stationary.  The legacy C-space
+        # sampler retains the same-pose defer gate to avoid duplicate labels.
+        self.defer_training_until_motion = self.field_space_backend != "workspace"
+        self.defer_training_q = (
+            np.asarray(self.current_joints, dtype=np.float64).copy()
+            if self.defer_training_until_motion else None
+        )
+        self.defer_training_publish_time = (
+            self.last_trajectory_publish_wall_time
+            if self.defer_training_until_motion else 0.0
+        )
         self.latest_goal_meta = None
         return False
 

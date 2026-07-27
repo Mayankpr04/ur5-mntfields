@@ -24,6 +24,15 @@ def generate_launch_description():
     allow_uncertified_anchor_checkpoint = LaunchConfiguration(
         "allow_uncertified_anchor_checkpoint"
     )
+    field_space_backend = LaunchConfiguration("field_space_backend")
+    allow_uncertified_workspace_checkpoint = LaunchConfiguration(
+        "allow_uncertified_workspace_checkpoint"
+    )
+    workspace_planning_time_limit_s = LaunchConfiguration("workspace_planning_time_limit_s")
+    workspace_rollout_candidates = LaunchConfiguration("workspace_rollout_candidates")
+    workspace_rollout_ik_candidates = LaunchConfiguration("workspace_rollout_ik_candidates")
+    workspace_rollout_max_detour_m = LaunchConfiguration("workspace_rollout_max_detour_m")
+    workspace_rollout_ik_workers = LaunchConfiguration("workspace_rollout_ik_workers")
     planner_type = LaunchConfiguration("planner_type")
     clearance_backend = LaunchConfiguration("clearance_backend")
     planner_direct_edge = LaunchConfiguration("planner_direct_edge")
@@ -204,7 +213,14 @@ def generate_launch_description():
                 "checkpoint_path": checkpoint_path,
                 "planner_mode": planner_mode,
                 "planner_type": planner_type,
+                "field_space_backend": field_space_backend,
                 "allow_uncertified_anchor_checkpoint": allow_uncertified_anchor_checkpoint,
+                "allow_uncertified_workspace_checkpoint": allow_uncertified_workspace_checkpoint,
+                "workspace_planning_time_limit_s": workspace_planning_time_limit_s,
+                "workspace_rollout_candidates": workspace_rollout_candidates,
+                "workspace_rollout_ik_candidates": workspace_rollout_ik_candidates,
+                "workspace_rollout_max_detour_m": workspace_rollout_max_detour_m,
+                "workspace_rollout_ik_workers": workspace_rollout_ik_workers,
                 "clearance_backend": clearance_backend,
                 "planner_direct_edge": planner_direct_edge,
                 "planner_shortcut": planner_shortcut,
@@ -325,14 +341,32 @@ def generate_launch_description():
             ),
             DeclareLaunchArgument("planner_mode", default_value="bidirectional"),
             DeclareLaunchArgument(
+                "field_space_backend",
+                default_value="cspace",
+                description="Checkpoint/planner coordinates: cspace or workspace.",
+            ),
+            DeclareLaunchArgument(
                 "allow_uncertified_anchor_checkpoint",
                 default_value="false",
                 description="Diagnostic-only override allowing field_anchor to load weights_partial.pt.",
             ),
             DeclareLaunchArgument(
+                "allow_uncertified_workspace_checkpoint",
+                default_value="false",
+                description=(
+                    "Diagnostic-only override allowing workspace_field to load weights_partial.pt; "
+                    "live exact arm validation remains enabled."
+                ),
+            ),
+            DeclareLaunchArgument("workspace_planning_time_limit_s", default_value="5.0"),
+            DeclareLaunchArgument("workspace_rollout_candidates", default_value="32"),
+            DeclareLaunchArgument("workspace_rollout_ik_candidates", default_value="4"),
+            DeclareLaunchArgument("workspace_rollout_max_detour_m", default_value="0.50"),
+            DeclareLaunchArgument("workspace_rollout_ik_workers", default_value="1"),
+            DeclareLaunchArgument(
                 "planner_type",
                 default_value="field_search",
-                description="Planner implementation: field_anchor, field, field_search, learned_speed_search, or rrt_connect.",
+                description="Planner implementation: workspace_field, field_anchor, field, field_search, learned_speed_search, or rrt_connect.",
             ),
             DeclareLaunchArgument(
                 "planner_direct_edge",

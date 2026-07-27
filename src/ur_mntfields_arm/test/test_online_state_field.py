@@ -253,6 +253,7 @@ def test_known_robot_centers_clear_self_filtered_unknown_voxels():
     assert voxel_map.integrate_known_free_points(center[None, :]) == 1
     assert voxel_map.is_observed_free(center)
     assert key not in voxel_map.occupied
+    np.testing.assert_allclose(voxel_map.free_points(), voxel_map._center(key)[None, :])
 
     # Re-observing the same robot center does not churn map versions.
     version = voxel_map.map_version
@@ -435,7 +436,7 @@ def test_sim_training_launch_is_wired_to_online_limits():
     assert "replay_buffer_capacity: 300000" in config
     assert "online_active_candidate_count: 65536" in config
     assert "online_certification_route_count: 200" in config
-    assert "training_wall_time_limit_s: 720.0" in config
+    assert "training_wall_time_limit_s: 660.0" in config
     assert "online_map_freeze_s: 90.0" in config
     assert "state_readiness_min_free_recall: 0.60" in config
     assert "field_diag_min_near_far_gap" not in config

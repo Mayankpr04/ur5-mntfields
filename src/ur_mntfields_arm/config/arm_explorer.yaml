@@ -23,6 +23,12 @@ arm_mntfields_explorer:
     robot_self_filter_padding_m: 0.04
     robot_self_filter_tool_radius_m: 0.08
     robot_self_filter_mount_radius_m: 0.07
+    field_space_backend: cspace
+    workspace_camera_radius_m: 0.03
+    workspace_planning_clearance_m: 0.02
+    workspace_coverage_radius: 0.04
+    workspace_stratified_free_samples_per_ray: 4
+    workspace_training_max_rays: 24000
     # Active NTFields Algorithm 1: 2000 samples and 5 online updates.
     sample_pairs_per_step: 2000
     sampling_mode: joint_local_6d

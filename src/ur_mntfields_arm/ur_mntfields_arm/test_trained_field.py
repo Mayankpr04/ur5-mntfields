@@ -27,6 +27,9 @@ from ur_mntfields_arm.collision_checker import (
 )
 from ur_mntfields_arm.planner import ArmFieldPlanner, JointSpaceRRTConnectPlanner
 from ur_mntfields_arm.ur5_kinematics import JOINT_NAMES, UR5Kinematics, look_at_rotation
+from ur_mntfields_arm.workspace_field_model import WorkspaceFieldModel
+from ur_mntfields_arm.workspace_planner import WorkspaceFieldPlanner
+from ur_mntfields_arm.workspace_training import normalize_workspace_xyz
 
 
 def _requires_certified_learned_checkpoint(planner_type: str) -> bool:
@@ -142,7 +145,18 @@ class FieldPathTest(Node):
         self.declare_parameter("rollout_max_steps", 120)
         self.declare_parameter("planner_mode", "bidirectional")
         self.declare_parameter("planner_type", "field_search")
+        self.declare_parameter("field_space_backend", "cspace")
         self.declare_parameter("allow_uncertified_anchor_checkpoint", False)
+        self.declare_parameter("allow_uncertified_workspace_checkpoint", False)
+        self.declare_parameter("workspace_planning_clearance_m", 0.02)
+        self.declare_parameter("workspace_min_conservative_speed", 0.20)
+        self.declare_parameter("workspace_max_unsafe_probability", 0.10)
+        self.declare_parameter("workspace_step_m", 0.02)
+        self.declare_parameter("workspace_planning_time_limit_s", 1.0)
+        self.declare_parameter("workspace_rollout_candidates", 32)
+        self.declare_parameter("workspace_rollout_ik_candidates", 12)
+        self.declare_parameter("workspace_rollout_max_detour_m", 0.50)
+        self.declare_parameter("workspace_rollout_ik_workers", 1)
         self.declare_parameter("planner_direct_edge", True)
         self.declare_parameter("planner_shortcut", True)
         self.declare_parameter("budgeted_anchor_count", 1)
@@ -300,6 +314,42 @@ class FieldPathTest(Node):
         self.rollout_max_steps = int(self.get_parameter("rollout_max_steps").value)
         self.planner_mode = str(self.get_parameter("planner_mode").value).strip().lower()
         self.planner_type = str(self.get_parameter("planner_type").value).strip().lower()
+        self.field_space_backend = str(
+            self.get_parameter("field_space_backend").value
+        ).strip().lower()
+        if self.field_space_backend not in {"cspace", "workspace"}:
+            raise ValueError("field_space_backend must be 'cspace' or 'workspace'")
+        self.allow_uncertified_workspace_checkpoint = bool(
+            self.get_parameter("allow_uncertified_workspace_checkpoint").value
+        )
+        self.workspace_planning_clearance_m = max(
+            0.0, float(self.get_parameter("workspace_planning_clearance_m").value)
+        )
+        self.workspace_min_conservative_speed = float(
+            self.get_parameter("workspace_min_conservative_speed").value
+        )
+        self.workspace_max_unsafe_probability = float(
+            self.get_parameter("workspace_max_unsafe_probability").value
+        )
+        self.workspace_step_m = max(
+            0.005, float(self.get_parameter("workspace_step_m").value)
+        )
+        self.workspace_planning_time_limit_s = max(
+            0.05, float(self.get_parameter("workspace_planning_time_limit_s").value)
+        )
+        self.workspace_rollout_candidates = max(
+            1, int(self.get_parameter("workspace_rollout_candidates").value)
+        )
+        self.workspace_rollout_ik_candidates = max(
+            1, int(self.get_parameter("workspace_rollout_ik_candidates").value)
+        )
+        self.workspace_rollout_max_detour_m = max(
+            self.workspace_step_m,
+            float(self.get_parameter("workspace_rollout_max_detour_m").value),
+        )
+        self.workspace_rollout_ik_workers = max(
+            1, int(self.get_parameter("workspace_rollout_ik_workers").value)
+        )
         self.planner_direct_edge = bool(self.get_parameter("planner_direct_edge").value)
         self.planner_shortcut = bool(self.get_parameter("planner_shortcut").value)
         self.budgeted_anchor_count = int(np.clip(int(self.get_parameter("budgeted_anchor_count").value), 1, 2))
@@ -515,67 +565,108 @@ class FieldPathTest(Node):
         self.tf_buffer = Buffer()
         self.tf_listener = TransformListener(self.tf_buffer, self)
         self.kinematics = UR5Kinematics(str(self.get_parameter("ur_type").value))
-        self.field_model = ArmFieldModel(self.model_dir)
-        self.learned_only_execution = _requires_certified_learned_checkpoint(self.planner_type)
+        self.learned_only_execution = (
+            self.field_space_backend == "cspace"
+            and _requires_certified_learned_checkpoint(self.planner_type)
+        )
         anchor_mode = self.planner_type in {
             "field_anchor", "network_anchor", "budgeted_anchor"
         }
         self.allow_uncertified_anchor_checkpoint = bool(
             self.get_parameter("allow_uncertified_anchor_checkpoint").value
         ) and anchor_mode
-        require_certified_checkpoint = _checkpoint_requires_certification(
-            self.planner_type,
-            allow_uncertified_anchor_checkpoint=self.allow_uncertified_anchor_checkpoint,
-        )
-        self.field_model.load_checkpoint(
-            self._resolve_checkpoint(), certified_execution=require_certified_checkpoint
-        )
-        if self.allow_uncertified_anchor_checkpoint and not self.field_model.certification_passed:
-            self.get_logger().warn(
-                "DIAGNOSTIC ONLY: field_anchor is loading an uncertified partial checkpoint. "
-                "No runtime geometric validation is enabled; do not use this mode on hardware."
+        if self.field_space_backend == "workspace":
+            if self.planner_type not in {"workspace", "workspace_field", "workspace_hybrid"}:
+                raise ValueError(
+                    "workspace checkpoints require planner_type=workspace_field"
+                )
+            self.field_model = WorkspaceFieldModel(self.model_dir)
+            self.field_model.load_checkpoint(
+                self._resolve_checkpoint(),
+                certified_execution=not self.allow_uncertified_workspace_checkpoint,
             )
-        self.planner = ArmFieldPlanner(self.field_model, self.kinematics)
+            self.planner = WorkspaceFieldPlanner(
+                self.field_model,
+                self.kinematics,
+                self.camera_in_tool,
+                clearance_margin_m=self.workspace_planning_clearance_m,
+                min_conservative_speed=self.workspace_min_conservative_speed,
+                max_unsafe_probability=self.workspace_max_unsafe_probability,
+                workspace_step_m=self.workspace_step_m,
+                joint_edge_step_rad=self.path_shortcut_interp_step_rad,
+                planning_time_limit_s=self.workspace_planning_time_limit_s,
+                rollout_candidate_count=self.workspace_rollout_candidates,
+                rollout_ik_candidate_count=self.workspace_rollout_ik_candidates,
+                rollout_max_detour_m=self.workspace_rollout_max_detour_m,
+                rollout_ik_workers=self.workspace_rollout_ik_workers,
+            )
+            self.budgeted_anchor_planner = None
+            if not self.field_model.certification_passed:
+                self.get_logger().warn(
+                    "DIAGNOSTIC ONLY: workspace_field is loading an uncertified partial "
+                    "checkpoint. Live exact arm validation remains enabled."
+                )
+        else:
+            self.field_model = ArmFieldModel(self.model_dir)
+            require_certified_checkpoint = _checkpoint_requires_certification(
+                self.planner_type,
+                allow_uncertified_anchor_checkpoint=self.allow_uncertified_anchor_checkpoint,
+            )
+            self.field_model.load_checkpoint(
+                self._resolve_checkpoint(), certified_execution=require_certified_checkpoint
+            )
+            if self.allow_uncertified_anchor_checkpoint and not self.field_model.certification_passed:
+                self.get_logger().warn(
+                    "DIAGNOSTIC ONLY: field_anchor is loading an uncertified partial checkpoint. "
+                    "No runtime geometric validation is enabled; do not use this mode on hardware."
+                )
+            self.planner = ArmFieldPlanner(self.field_model, self.kinematics)
+            self.budgeted_anchor_planner = BudgetedFieldAnchorPlanner(
+                self.planner,
+                self.kinematics,
+                BudgetedAnchorConfig(
+                    anchor_budget=self.budgeted_anchor_count,
+                    max_candidates=self.budgeted_anchor_max_candidates,
+                    max_probes=self.budgeted_anchor_max_probes,
+                    anchor_clearance_min_m=self.budgeted_anchor_clearance_min_m,
+                    probe_clearance_min_m=self.trajectory_collision_margin_m,
+                    learned_min_speed=self.learned_speed_search_min_speed,
+                    planning_edge_step_rad=self.path_shortcut_interp_step_rad,
+                    enforce_learned_safety=not self.allow_uncertified_anchor_checkpoint,
+                ),
+                camera_in_tool=self.camera_in_tool,
+            )
         self.rrt_planner = JointSpaceRRTConnectPlanner(self.kinematics)
-        self.budgeted_anchor_planner = BudgetedFieldAnchorPlanner(
-            self.planner,
-            self.kinematics,
-            BudgetedAnchorConfig(
-                anchor_budget=self.budgeted_anchor_count,
-                max_candidates=self.budgeted_anchor_max_candidates,
-                max_probes=self.budgeted_anchor_max_probes,
-                anchor_clearance_min_m=self.budgeted_anchor_clearance_min_m,
-                probe_clearance_min_m=self.trajectory_collision_margin_m,
-                learned_min_speed=self.learned_speed_search_min_speed,
-                planning_edge_step_rad=self.path_shortcut_interp_step_rad,
-                enforce_learned_safety=not self.allow_uncertified_anchor_checkpoint,
-            ),
-            camera_in_tool=self.camera_in_tool,
-        )
         self.budgeted_anchors_initialized = False
-        self.planner.set_score_weights(
-            joint_edge=self.field_path_joint_edge_weight,
-            turn=self.field_path_turn_weight,
-            tool_edge=self.field_path_tool_edge_weight,
-            tool_goal=self.field_path_tool_goal_weight,
-            clearance_penalty=self.field_path_clearance_penalty_weight,
-            clearance_soft_margin_m=self.field_path_clearance_soft_margin_m,
-            return_first_goal=self.field_path_return_first_goal,
-            forward_probe_fraction=self.field_path_forward_probe_fraction,
-            cartesian_candidate_count=self.field_cartesian_candidate_count,
-            cartesian_candidate_step_m=self.field_cartesian_candidate_step_m,
-            cartesian_candidate_damping=self.field_cartesian_candidate_damping,
-            cartesian_shortcut_enabled=self.cartesian_shortcut_enabled,
-            cartesian_shortcut_tool_weight=self.cartesian_shortcut_tool_weight,
-            cartesian_shortcut_joint_weight=self.cartesian_shortcut_joint_weight,
-            cartesian_shortcut_smoothness_weight=self.cartesian_shortcut_smoothness_weight,
-            cartesian_shortcut_min_improvement=self.cartesian_shortcut_min_improvement,
-            cartesian_shortcut_max_skip=self.cartesian_shortcut_max_skip,
-            cartesian_shortcut_try_reverse=self.cartesian_shortcut_try_reverse,
+        if self.field_space_backend == "cspace":
+            self.planner.set_score_weights(
+                joint_edge=self.field_path_joint_edge_weight,
+                turn=self.field_path_turn_weight,
+                tool_edge=self.field_path_tool_edge_weight,
+                tool_goal=self.field_path_tool_goal_weight,
+                clearance_penalty=self.field_path_clearance_penalty_weight,
+                clearance_soft_margin_m=self.field_path_clearance_soft_margin_m,
+                return_first_goal=self.field_path_return_first_goal,
+                forward_probe_fraction=self.field_path_forward_probe_fraction,
+                cartesian_candidate_count=self.field_cartesian_candidate_count,
+                cartesian_candidate_step_m=self.field_cartesian_candidate_step_m,
+                cartesian_candidate_damping=self.field_cartesian_candidate_damping,
+                cartesian_shortcut_enabled=self.cartesian_shortcut_enabled,
+                cartesian_shortcut_tool_weight=self.cartesian_shortcut_tool_weight,
+                cartesian_shortcut_joint_weight=self.cartesian_shortcut_joint_weight,
+                cartesian_shortcut_smoothness_weight=self.cartesian_shortcut_smoothness_weight,
+                cartesian_shortcut_min_improvement=self.cartesian_shortcut_min_improvement,
+                cartesian_shortcut_max_skip=self.cartesian_shortcut_max_skip,
+                cartesian_shortcut_try_reverse=self.cartesian_shortcut_try_reverse,
+            )
+        path_tool_goal_weight = (
+            float("nan") if self.field_space_backend == "workspace"
+            else self.planner.path_tool_goal_weight
         )
         self.get_logger().info(
             "Field test planner config: "
-            f"type={self.planner_type} mode={self.planner_mode} clearance_backend={self.clearance_backend} "
+            f"type={self.planner_type} space={self.field_space_backend} "
+            f"mode={self.planner_mode} clearance_backend={self.clearance_backend} "
             f"direct_edge={self.planner_direct_edge} shortcut={self.planner_shortcut} "
             f"rrt_step_size_q={self.rrt_step_size_q:.3f} rrt_max_iters={self.rrt_max_iters} "
             f"rrt_edge_check_step_rad={self.rrt_edge_check_step_rad:.3f} "
@@ -587,7 +678,7 @@ class FieldPathTest(Node):
             f"collision_margin_m={self.trajectory_collision_margin_m:.4f} "
             f"path_joint_w={self.field_path_joint_edge_weight:.3f} "
             f"path_tool_edge_w={self.field_path_tool_edge_weight:.3f} "
-            f"path_tool_goal_w={self.planner.path_tool_goal_weight:.3f} "
+            f"path_tool_goal_w={path_tool_goal_weight:.3f} "
             f"path_clearance_w={self.field_path_clearance_penalty_weight:.3f} "
             f"path_return_first_goal={self.field_path_return_first_goal} "
             f"path_forward_probe_fraction={self.field_path_forward_probe_fraction:.2f} "
@@ -1706,6 +1797,37 @@ class FieldPathTest(Node):
         return out
 
     def _field_candidate_precheck(self, q_start: np.ndarray, q_goal: np.ndarray) -> dict[str, float | bool]:
+        if self.field_space_backend == "workspace":
+            camera_xyz = np.asarray([
+                self.kinematics.tool_to_camera_pose(
+                    self.kinematics.fk(q), self.camera_in_tool
+                )[:3, 3]
+                for q in (q_start, q_goal)
+            ], dtype=np.float32)
+            normalized = normalize_workspace_xyz(camera_xyz, self.field_model.xyz_bounds)
+            _raw, unsafe, conservative = self.field_model.predict_normalized_state_geometry(
+                normalized
+            )
+            supported = self.planner._supported_mask(normalized)
+            if self.field_model.coverage_tree is None:
+                support_distance = np.full(2, np.inf, dtype=np.float64)
+            else:
+                support_distance, _ = self.field_model.coverage_tree.query(normalized, k=1)
+                support_distance = np.asarray(support_distance, dtype=np.float64)
+            speed0 = float(conservative[0])
+            speed1 = float(conservative[1])
+            return {
+                "ok": bool(np.all(supported)),
+                "field_speed_start": speed0,
+                "field_speed_goal": speed1,
+                "field_goal_nbhd_mean": speed1,
+                "field_goal_nbhd_min": speed1,
+                "workspace_unsafe_start": float(unsafe[0]),
+                "workspace_unsafe_goal": float(unsafe[1]),
+                "workspace_support_start": float(support_distance[0]),
+                "workspace_support_goal": float(support_distance[1]),
+                "workspace_coverage_radius": float(self.field_model.coverage_radius),
+            }
         if not self.field_precheck_enabled:
             return {"ok": True, "field_speed_start": -1.0, "field_speed_goal": -1.0, "field_goal_nbhd_mean": -1.0, "field_goal_nbhd_min": -1.0}
         q_start = np.asarray(q_start, dtype=np.float64)
@@ -1762,6 +1884,18 @@ class FieldPathTest(Node):
     def _field_speed_at_waypoint(self, q_waypoint: np.ndarray | None, q_goal: np.ndarray) -> float:
         if q_waypoint is None:
             return -1.0
+        if self.field_space_backend == "workspace":
+            xyz = self.kinematics.tool_to_camera_pose(
+                self.kinematics.fk(q_waypoint), self.camera_in_tool
+            )[:3, 3]
+            normalized = normalize_workspace_xyz(
+                np.asarray(xyz, dtype=np.float32).reshape(1, 3),
+                self.field_model.xyz_bounds,
+            )
+            _raw, _unsafe, conservative = self.field_model.predict_normalized_state_geometry(
+                normalized
+            )
+            return float(conservative[0]) if len(conservative) else -1.0
         if hasattr(self.field_model, "predict_normalized_state_geometry"):
             speed = self.planner.learned_state_speeds(
                 np.asarray(q_waypoint, dtype=np.float64).reshape(1, 6)
@@ -1868,6 +2002,15 @@ class FieldPathTest(Node):
         for idx, (q_goal, actual_pose, candidate_score, goal_clearance) in enumerate(candidates[: self.max_goal_candidates], start=1):
             field_diag = self._field_candidate_precheck(q_start, q_goal)
             if not bool(field_diag.get("ok", True)):
+                workspace_reason = ""
+                if self.field_space_backend == "workspace":
+                    workspace_reason = (
+                        f" unsafe_start={float(field_diag.get('workspace_unsafe_start', np.inf)):.4f}"
+                        f" unsafe_goal={float(field_diag.get('workspace_unsafe_goal', np.inf)):.4f}"
+                        f" support_start={float(field_diag.get('workspace_support_start', np.inf)):.4f}"
+                        f" support_goal={float(field_diag.get('workspace_support_goal', np.inf)):.4f}"
+                        f" support_radius={float(field_diag.get('workspace_coverage_radius', 0.0)):.4f}"
+                    )
                 self.get_logger().info(
                     f"{self.active_goal_label} candidate={idx}/{max_candidates} "
                     f"rejected by field precheck: goal_q={np.round(q_goal, 3).tolist()} "
@@ -1875,6 +2018,7 @@ class FieldPathTest(Node):
                     f"field_speed_goal={float(field_diag.get('field_speed_goal', -1.0)):.4f} "
                     f"field_goal_nbhd_mean={float(field_diag.get('field_goal_nbhd_mean', -1.0)):.4f} "
                     f"field_goal_nbhd_min={float(field_diag.get('field_goal_nbhd_min', -1.0)):.4f}"
+                    f"{workspace_reason}"
                 )
                 sweep_results.append(
                     {
@@ -2017,6 +2161,13 @@ class FieldPathTest(Node):
         q_start: np.ndarray,
         q_goal: np.ndarray,
     ) -> np.ndarray:
+        if self.field_space_backend == "workspace":
+            goal_camera_xyz = self.kinematics.tool_to_camera_pose(
+                self.kinematics.fk(q_goal), self.camera_in_tool
+            )[:3, 3]
+            return self.planner.plan(
+                q_start, goal_camera_xyz, checker, q_goal=q_goal
+            )
         if self.planner_type in ("rrt", "rrt_connect", "rrtconnect"):
             return self.rrt_planner.plan(
                 checker,
@@ -2276,12 +2427,22 @@ class FieldPathTest(Node):
         )
         field_diag = self._field_candidate_precheck(q_start, q_goal)
         if self.planner_type not in ("rrt", "rrt_connect", "rrtconnect") and not bool(field_diag.get("ok", True)):
+            workspace_reason = ""
+            if self.field_space_backend == "workspace":
+                workspace_reason = (
+                    f" unsafe_start={float(field_diag.get('workspace_unsafe_start', np.inf)):.4f}"
+                    f" unsafe_goal={float(field_diag.get('workspace_unsafe_goal', np.inf)):.4f}"
+                    f" support_start={float(field_diag.get('workspace_support_start', np.inf)):.4f}"
+                    f" support_goal={float(field_diag.get('workspace_support_goal', np.inf)):.4f}"
+                    f" support_radius={float(field_diag.get('workspace_coverage_radius', 0.0)):.4f}"
+                )
             self.get_logger().warn(
                 f"{self.active_goal_label} rejected by field precheck: goal_q={np.round(q_goal, 3).tolist()} "
                 f"field_speed_start={float(field_diag.get('field_speed_start', -1.0)):.4f} "
                 f"field_speed_goal={float(field_diag.get('field_speed_goal', -1.0)):.4f} "
                 f"field_goal_nbhd_mean={float(field_diag.get('field_goal_nbhd_mean', -1.0)):.4f} "
                 f"field_goal_nbhd_min={float(field_diag.get('field_goal_nbhd_min', -1.0)):.4f}"
+                f"{workspace_reason}"
             )
             return None
         plan_t0 = time.perf_counter()
@@ -2522,7 +2683,15 @@ class FieldPathTest(Node):
         sampled = sampled[::stride].copy()
         if not np.allclose(sampled[-1], pts[-1]):
             sampled = np.vstack((sampled, pts[-1]))
-        window = max(1, self.trajectory_smoothing_window)
+        # A workspace path has already been densely exact-checked after IK.
+        # Joint moving-average smoothing changes the robot geometry and was
+        # observed to turn a 52 mm route into a collision. Preserve workspace
+        # waypoints; time parameterization supplies smooth velocities without
+        # altering the validated configurations.
+        window = (
+            1 if isinstance(self.planner, WorkspaceFieldPlanner)
+            else max(1, self.trajectory_smoothing_window)
+        )
         if window > 1 and len(sampled) > 2:
             half = window // 2
             smoothed = sampled.copy()
