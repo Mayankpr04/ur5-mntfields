@@ -11,6 +11,28 @@ ROS 2 workspace packages for online MNTFields/NTFields-style exploration with a 
 
 Generated training outputs, checkpoints, point clouds, images, build products, and external reference repositories are intentionally ignored.
 
+## Try the pretrained SE(3) pose field
+
+This branch includes an obstacle-cabinet SE(3) tool-pose checkpoint and the
+fused voxel map needed for collision validation. After installing the Python
+dependencies, run its five-goal offline test directly from the source tree:
+
+```bash
+./scripts/run_pretrained_se3_test.sh cpu
+```
+
+Use `cuda:0` as the second argument on a CUDA-enabled machine:
+
+```bash
+./scripts/run_pretrained_se3_test.sh cuda:0
+```
+
+Reports are written to `offline_testing/pretrained_se3`. The test distinguishes raw
+field convergence from IK and full robot/camera collision success; a research
+checkpoint is not expected to achieve a 100% trajectory success rate. See
+[`pretrained/obstacle_cabinet/README.md`](pretrained/obstacle_cabinet/README.md)
+for artifact provenance and checksums.
+
 ## Branches
 
 - `main`: empty-cabinet simulation and baseline online training stack.

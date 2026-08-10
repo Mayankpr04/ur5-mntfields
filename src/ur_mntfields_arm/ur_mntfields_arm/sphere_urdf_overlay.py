@@ -134,6 +134,9 @@ def render_overlay(
     out_path: Path,
     ur_type: str = "ur5",
     urdf_path: Path = Path("/home/mayank/ur_ws/curobo_configs/ur5_wrist_camera.urdf"),
+    selected_links: tuple[str, ...] = tuple(LINK_NAMES),
+    elevation_deg: float = 25.0,
+    azimuth_deg: float = -55.0,
 ) -> Path:
     kin = UR5Kinematics(ur_type=ur_type)
     checker = UR5PointCloudCollisionChecker(kin, np.zeros((0, 3), dtype=np.float32))
@@ -143,37 +146,51 @@ def render_overlay(
 
     fig = plt.figure(figsize=(10.5, 8.5))
     ax = fig.add_subplot(111, projection="3d")
-    all_points = [sphere_centers]
+    all_points: list[np.ndarray] = []
     colors = plt.get_cmap("tab10")
+    selected = set(selected_links)
+    sphere_counts = [len(spheres) for spheres in checker.link_spheres_local]
+    sphere_link_names = np.concatenate([
+        np.full(count, link_name, dtype=object)
+        for count, link_name in zip(sphere_counts, LINK_NAMES)
+    ])
 
     for idx, link_name in enumerate(LINK_NAMES):
+        if link_name not in selected:
+            continue
         mesh_path, collision_origin = mesh_specs[link_name]
         mesh = trimesh.load_mesh(mesh_path, force="mesh")
         mesh.apply_transform(frames[idx] @ collision_origin)
         all_points.append(np.asarray(mesh.vertices))
         _add_mesh(ax, mesh, colors(idx % 10, alpha=0.22))
 
-    for center, radius in zip(sphere_centers, sphere_radii):
+    selected_spheres = np.asarray([
+        name in selected for name in sphere_link_names
+    ], dtype=bool)
+    visible_centers = sphere_centers[selected_spheres]
+    visible_radii = sphere_radii[selected_spheres]
+    all_points.append(visible_centers)
+    for center, radius in zip(visible_centers, visible_radii):
         sphere = trimesh.creation.icosphere(subdivisions=1, radius=float(radius))
         sphere.apply_translation(center)
         _add_mesh(ax, sphere, (0.95, 0.25, 0.05, 0.28))
 
     ax.scatter(
-        sphere_centers[:, 0],
-        sphere_centers[:, 1],
-        sphere_centers[:, 2],
+        visible_centers[:, 0],
+        visible_centers[:, 1],
+        visible_centers[:, 2],
         c="red",
-        s=np.maximum(8.0, 1600.0 * sphere_radii),
+        s=np.maximum(8.0, 1600.0 * visible_radii),
         depthshade=False,
         label="sphere centers",
     )
     ee = kin.fk(q)
     ax.scatter([ee[0, 3]], [ee[1, 3]], [ee[2, 3]], c="black", s=60, label="tool0")
-    ax.set_title("UR5 collision meshes with NTFields sphere model")
+    ax.set_title("UR5 collision meshes with NTFields sphere model\n" + ", ".join(selected_links))
     ax.set_xlabel("x [m]")
     ax.set_ylabel("y [m]")
     ax.set_zlabel("z [m]")
-    ax.view_init(elev=25, azim=-55)
+    ax.view_init(elev=float(elevation_deg), azim=float(azimuth_deg))
     ax.legend(loc="upper right")
     _set_equal_axes(ax, np.vstack(all_points))
     fig.tight_layout()
@@ -192,6 +209,33 @@ def main():
     )
     parser.add_argument("--ur-type", default="ur5", help="UR description type, default ur5.")
     parser.add_argument(
+        "--q-npz",
+        type=Path,
+        default=None,
+        help="Optional trajectory diagnostic NPZ containing rejected_q or accepted_joint_path.",
+    )
+    parser.add_argument(
+        "--q-key",
+        choices=("rejected_q", "accepted_joint_path"),
+        default="rejected_q",
+        help="Array selected from --q-npz.",
+    )
+    parser.add_argument(
+        "--q-index",
+        type=int,
+        default=-1,
+        help="Row selected from --q-key; defaults to the last configuration.",
+    )
+    parser.add_argument(
+        "--links",
+        nargs="+",
+        choices=LINK_NAMES,
+        default=LINK_NAMES,
+        help="Only render these collision links and their spheres.",
+    )
+    parser.add_argument("--elev", type=float, default=25.0, help="Plot elevation in degrees.")
+    parser.add_argument("--azim", type=float, default=-55.0, help="Plot azimuth in degrees.")
+    parser.add_argument(
         "--urdf",
         default="/home/mayank/ur_ws/curobo_configs/ur5_wrist_camera.urdf",
         help="Flattened URDF used for collision mesh origins.",
@@ -202,8 +246,23 @@ def main():
         help="Output PNG path.",
     )
     args = parser.parse_args()
-    q = _parse_q(args.q)
-    out = render_overlay(q, Path(args.out).expanduser(), ur_type=args.ur_type, urdf_path=Path(args.urdf).expanduser())
+    if args.q_npz is not None:
+        with np.load(args.q_npz.expanduser(), allow_pickle=False) as data:
+            values = np.asarray(data[args.q_key], dtype=np.float64).reshape(-1, 6)
+        if not len(values):
+            raise ValueError(f"{args.q_key} is empty in {args.q_npz}")
+        q = values[args.q_index]
+    else:
+        q = _parse_q(args.q)
+    out = render_overlay(
+        q,
+        Path(args.out).expanduser(),
+        ur_type=args.ur_type,
+        urdf_path=Path(args.urdf).expanduser(),
+        selected_links=tuple(args.links),
+        elevation_deg=args.elev,
+        azimuth_deg=args.azim,
+    )
     print(f"wrote_overlay={out}")
     print("joint_order=" + ",".join(JOINT_NAMES))
     print("q_rad=" + " ".join(f"{v:.6f}" for v in q.tolist()))

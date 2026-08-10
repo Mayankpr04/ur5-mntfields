@@ -214,9 +214,48 @@ class Model:
         if state_data is None or len(state_data) == 0 or self.optimizer is None:
             return None
         data = state_data.to(self.device).float()
-        q = data[:, : self.dim].detach().requires_grad_(True)
         target_speed = torch.clamp(data[:, self.dim + 1], 0.0, 1.0)
         target_normal = data[:, self.dim + 2 : self.dim + 2 + self.dim]
+
+        # The direct MNTFields-TB network deliberately has no independent
+        # geometry/unsafe head. In this variant the state replay supplies the
+        # expert endpoint labels for the pair-conditioned Eikonal objective.
+        # Do not require or recreate the old auxiliary head.
+        if not hasattr(self.network, "state_geometry"):
+            if pair_points is None or len(pair_points) == 0:
+                return None
+            points = pair_points.to(self.device).float()
+            pair_count = min(int(len(points)), int(len(data) // 2))
+            if pair_count <= 0:
+                return None
+            points = points[:pair_count]
+            idx0 = torch.arange(pair_count, device=self.device) * 2
+            idx1 = idx0 + 1
+            pair_targets = torch.stack(
+                (target_speed[idx0], target_speed[idx1]),
+                dim=1,
+            )
+            pair_normals = torch.cat(
+                (target_normal[idx0], target_normal[idx1]),
+                dim=1,
+            )
+            loss, loss_n, _ = self.function.Loss(
+                points,
+                pair_targets,
+                pair_normals,
+                beta=1.0,
+                gamma=0.001,
+                epoch=self.epoch,
+            )
+            self.network.train(True)
+            self.optimizer.zero_grad(set_to_none=True)
+            loss.backward()
+            self.optimizer.step()
+            self.epoch += 1
+            self.last_loss = float(loss_n.detach().item())
+            return self.last_loss
+
+        q = data[:, : self.dim].detach().requires_grad_(True)
         target_unsafe = torch.clamp(data[:, self.dim + 2 + self.dim], 0.0, 1.0)
         pred_speed, unsafe_logit = self.network.state_geometry(q)
 

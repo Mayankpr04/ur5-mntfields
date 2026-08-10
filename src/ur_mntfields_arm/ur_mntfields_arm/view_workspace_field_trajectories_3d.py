@@ -33,9 +33,12 @@ DEFAULT_GOALS_Q = np.asarray(
 def _auto_checkpoint(root: Path) -> Path:
     model_dir = root / "model"
     final = model_dir / "weights_final.pt"
+    success = model_dir / "weights_success.pt"
     partial = model_dir / "weights_partial.pt"
     if final.exists():
         return final
+    if success.exists():
+        return success
     # A partial checkpoint is the last trained state and can be newer than the
     # periodic epoch checkpoint.  Prefer it for diagnostics.
     if partial.exists():
@@ -86,7 +89,9 @@ def _load_occupied(root: Path, explicit: Path | None) -> np.ndarray:
 
 
 def _camera_xyz(kinematics: UR5Kinematics, camera_in_tool: np.ndarray, q: np.ndarray) -> np.ndarray:
-    return kinematics.tool_to_camera_pose(kinematics.fk(q), camera_in_tool)[:3, 3]
+    # Manipulation rollouts are controlled at tool0. The wrist camera remains
+    # collision geometry, but its offset is not used as the planned endpoint.
+    return kinematics.fk(q)[:3, 3]
 
 
 def _draw_box(ax, box: np.ndarray, color: str, alpha: float) -> None:

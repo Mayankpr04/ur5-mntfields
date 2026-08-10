@@ -20,8 +20,27 @@ class UR5PointCloudCollisionChecker:
         support_box_count: int = 0,
         support_point_ignore_padding_m: float = 0.15,
         attached_spheres_local: np.ndarray | None = None,
+        planning_self_collision_offset_m: float = 0.02,
+        forearm_wrist2_pair_offset_m: float = 0.019,
     ):
         self.kinematics = kinematics
+        # Planner APIs compare one scalar clearance against an environment
+        # margin (normally 20 mm). Robot sphere radii already encode link
+        # geometry, so self-collision should require zero overlap rather than
+        # another 20 mm between links. Adding the planning margin to the raw
+        # self-clearance makes the shared comparison enforce exactly that.
+        # Training calls clearance_and_normal_batch directly and therefore
+        # continues to receive the unshifted physical self-clearance.
+        self.planning_self_collision_offset_m = float(
+            max(0.0, planning_self_collision_offset_m)
+        )
+        # Mesh-overlay calibration showed that the conservative forearm and
+        # wrist-2 sphere envelopes close roughly 19 mm before the URDF
+        # collision meshes. Apply that allowance only to this non-adjacent
+        # link pair; every other self-collision pair remains unchanged.
+        self.forearm_wrist2_pair_offset_m = float(
+            max(0.0, forearm_wrist2_pair_offset_m)
+        )
         raw_occupied_points = np.asarray(occupied_points, dtype=np.float64).reshape(-1, 3)
         if box_obstacles is None:
             self.box_obstacles = np.zeros((0, 6), dtype=np.float64)
@@ -107,6 +126,47 @@ class UR5PointCloudCollisionChecker:
         self.link_spheres_local_t = [
             torch.as_tensor(arr, dtype=torch.float32, device=self.device) for arr in self.link_spheres_local
         ]
+        flat_link_ids = torch.cat(
+            [
+                torch.full(
+                    (len(spheres),),
+                    idx + 1,
+                    dtype=torch.long,
+                    device=self.device,
+                )
+                for idx, spheres in enumerate(self.link_spheres_local_t)
+            ],
+            dim=0,
+        )
+        sphere_indices = torch.arange(
+            len(flat_link_ids), dtype=torch.long, device=self.device
+        )
+        pair_i, pair_j = torch.triu_indices(
+            len(flat_link_ids),
+            len(flat_link_ids),
+            offset=1,
+            device=self.device,
+        )
+        # Spheres on the same or directly adjacent links intentionally overlap
+        # around their shared joint. Every other link pair is a physical
+        # self-collision candidate.
+        non_adjacent = torch.abs(
+            flat_link_ids[pair_i] - flat_link_ids[pair_j]
+        ) > 1
+        self.self_collision_pair_i_t = sphere_indices[pair_i[non_adjacent]]
+        self.self_collision_pair_j_t = sphere_indices[pair_j[non_adjacent]]
+        self.flat_sphere_link_ids_t = flat_link_ids
+        pair_link_i = flat_link_ids[self.self_collision_pair_i_t]
+        pair_link_j = flat_link_ids[self.self_collision_pair_j_t]
+        forearm_wrist2 = (
+            ((pair_link_i == 3) & (pair_link_j == 5))
+            | ((pair_link_i == 5) & (pair_link_j == 3))
+        )
+        self.self_collision_pair_offsets_t = torch.where(
+            forearm_wrist2,
+            torch.full_like(pair_link_i, self.forearm_wrist2_pair_offset_m, dtype=torch.float32),
+            torch.zeros_like(pair_link_i, dtype=torch.float32),
+        )
         sphere_count = sum(int(len(spheres)) for spheres in self.link_spheres_local)
         self.support_contact_sphere_mask_t = torch.zeros((sphere_count,), dtype=torch.bool, device=self.device)
         if sphere_count:
@@ -245,19 +305,189 @@ class UR5PointCloudCollisionChecker:
             joint_frames_before,
         )
 
+    def _self_collision_clearance_and_normal_torch(
+        self,
+        centers: torch.Tensor,
+        radii: torch.Tensor,
+        sphere_link_ids: torch.Tensor,
+        joint_frames_before: list[torch.Tensor],
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """Return closest non-adjacent link clearance and its C-space normal."""
+        batch_size = int(centers.shape[0])
+        if int(self.self_collision_pair_i_t.numel()) == 0:
+            return (
+                torch.full(
+                    (batch_size,),
+                    float("inf"),
+                    dtype=centers.dtype,
+                    device=centers.device,
+                ),
+                torch.zeros(
+                    (batch_size, 6),
+                    dtype=centers.dtype,
+                    device=centers.device,
+                ),
+            )
+        pair_i = self.self_collision_pair_i_t
+        pair_j = self.self_collision_pair_j_t
+        center_i = centers[:, pair_i, :]
+        center_j = centers[:, pair_j, :]
+        delta = center_i - center_j
+        center_distance = torch.linalg.vector_norm(delta, dim=2)
+        pair_clearance = (
+            center_distance
+            - radii[:, pair_i]
+            - radii[:, pair_j]
+            + self.self_collision_pair_offsets_t[None, :]
+        )
+        min_clearance_raw, min_pair = torch.min(pair_clearance, dim=1)
+        batch_idx = torch.arange(batch_size, device=centers.device)
+        closest_i = pair_i[min_pair]
+        closest_j = pair_j[min_pair]
+        closest_center_i = centers[batch_idx, closest_i]
+        closest_center_j = centers[batch_idx, closest_j]
+        pair_axis = closest_center_i - closest_center_j
+        pair_axis_norm = torch.linalg.vector_norm(
+            pair_axis, dim=1, keepdim=True
+        )
+        pair_axis = torch.where(
+            pair_axis_norm > 1.0e-8,
+            pair_axis / pair_axis_norm.clamp_min(1.0e-8),
+            torch.zeros_like(pair_axis),
+        )
+        link_i = sphere_link_ids[closest_i]
+        link_j = sphere_link_ids[closest_j]
+        joint_grad = torch.zeros(
+            (batch_size, 6), dtype=centers.dtype, device=centers.device
+        )
+        for joint_index in range(6):
+            frame = joint_frames_before[joint_index]
+            joint_origin = frame[:, :3, 3]
+            joint_axis = frame[:, :3, 2]
+            deriv_i = torch.cross(
+                joint_axis,
+                closest_center_i - joint_origin,
+                dim=1,
+            )
+            deriv_j = torch.cross(
+                joint_axis,
+                closest_center_j - joint_origin,
+                dim=1,
+            )
+            active_i = link_i > joint_index
+            active_j = link_j > joint_index
+            deriv_i = torch.where(
+                active_i[:, None], deriv_i, torch.zeros_like(deriv_i)
+            )
+            deriv_j = torch.where(
+                active_j[:, None], deriv_j, torch.zeros_like(deriv_j)
+            )
+            joint_grad[:, joint_index] = torch.sum(
+                (deriv_i - deriv_j) * pair_axis,
+                dim=1,
+            )
+        grad_norm = torch.linalg.vector_norm(
+            joint_grad, dim=1, keepdim=True
+        )
+        joint_grad = torch.where(
+            grad_norm > 1.0e-8,
+            joint_grad / grad_norm.clamp_min(1.0e-8),
+            torch.zeros_like(joint_grad),
+        )
+        # Keep this signed. Negative values encode penetration depth and are
+        # required both for unsafe training labels and for applying a separate
+        # planner margin without turning overlaps into apparent free space.
+        return min_clearance_raw, joint_grad
+
+    def _merge_self_collision_result(
+        self,
+        clearances: torch.Tensor,
+        joint_grad: torch.Tensor,
+        centers: torch.Tensor,
+        radii: torch.Tensor,
+        sphere_link_ids: torch.Tensor,
+        joint_frames_before: list[torch.Tensor],
+        self_collision_offset_m: float = 0.0,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        self_clearance, self_normal = (
+            self._self_collision_clearance_and_normal_torch(
+                centers,
+                radii,
+                sphere_link_ids,
+                joint_frames_before,
+            )
+        )
+        effective_self_clearance = (
+            self_clearance + max(0.0, float(self_collision_offset_m))
+        )
+        use_self = effective_self_clearance < clearances
+        return (
+            torch.where(use_self, effective_self_clearance, clearances),
+            torch.where(use_self[:, None], self_normal, joint_grad),
+        )
+
+    def self_collision_clearance_batch(
+        self, q_batch: np.ndarray
+    ) -> np.ndarray:
+        q = np.asarray(q_batch, dtype=np.float32)
+        if q.ndim == 1:
+            q = q[None, :]
+        if len(q) == 0:
+            return np.zeros((0,), dtype=np.float32)
+        with torch.no_grad():
+            q_t = torch.as_tensor(
+                q, dtype=torch.float32, device=self.device
+            )
+            centers, radii, sphere_link_ids, joint_frames = (
+                self._sphere_samples_batch_torch(q_t)
+            )
+            clearance, _ = self._self_collision_clearance_and_normal_torch(
+                centers,
+                radii,
+                sphere_link_ids,
+                joint_frames,
+            )
+        return clearance.detach().cpu().numpy().astype(np.float32)
+
     def clearance_and_normal_batch(
-        self, q_batch: np.ndarray, obstacle_chunk_size: int = 2048
+        self,
+        q_batch: np.ndarray,
+        obstacle_chunk_size: int = 2048,
+        self_collision_offset_m: float = 0.0,
     ) -> tuple[np.ndarray, np.ndarray]:
         q_batch = np.asarray(q_batch, dtype=np.float32)
         if q_batch.ndim == 1:
             q_batch = q_batch[None, :]
         if len(q_batch) == 0:
             return np.zeros((0,), dtype=np.float32), np.zeros((0, 6), dtype=np.float32)
-        if (self.kdtree is None or len(self.occupied_points) == 0) and len(self.box_obstacles) == 0:
-            return np.ones((len(q_batch),), dtype=np.float32), np.zeros((len(q_batch), 6), dtype=np.float32)
         with torch.no_grad():
             q_t = torch.as_tensor(q_batch, dtype=torch.float32, device=self.device)
             centers, radii, sphere_link_ids, joint_frames_before = self._sphere_samples_batch_torch(q_t)
+            if (
+                (self.kdtree is None or len(self.occupied_points) == 0)
+                and len(self.box_obstacles) == 0
+            ):
+                clearances, joint_grad = self._merge_self_collision_result(
+                    torch.ones(
+                        (len(q_batch),),
+                        dtype=torch.float32,
+                        device=self.device,
+                    ),
+                    torch.zeros(
+                        (len(q_batch), 6),
+                        dtype=torch.float32,
+                        device=self.device,
+                    ),
+                    centers,
+                    radii,
+                    sphere_link_ids,
+                    joint_frames_before,
+                    self_collision_offset_m=self_collision_offset_m,
+                )
+                return (
+                    clearances.detach().cpu().numpy().astype(np.float32),
+                    joint_grad.detach().cpu().numpy().astype(np.float32),
+                )
             flat_centers = centers.reshape(-1, 3)
             flat_count = int(flat_centers.shape[0])
 
@@ -342,13 +572,26 @@ class UR5PointCloudCollisionChecker:
             # even inside the box, so do not suppress those penetration labels.
             zero_mask = ((~selected_use_box) & (closest_dist <= 1e-8))[:, None]
             joint_grad = torch.where(zero_mask, torch.zeros_like(joint_grad), joint_grad)
+            clearances, joint_grad = self._merge_self_collision_result(
+                clearances,
+                joint_grad,
+                centers,
+                radii,
+                sphere_link_ids,
+                joint_frames_before,
+                self_collision_offset_m=self_collision_offset_m,
+            )
             return (
                 clearances.detach().cpu().numpy().astype(np.float32),
                 joint_grad.detach().cpu().numpy().astype(np.float32),
             )
 
     def clearance_batch(self, q_batch: np.ndarray, obstacle_chunk_size: int = 2048) -> np.ndarray:
-        clearances, _ = self.clearance_and_normal_batch(q_batch, obstacle_chunk_size=obstacle_chunk_size)
+        clearances, _ = self.clearance_and_normal_batch(
+            q_batch,
+            obstacle_chunk_size=obstacle_chunk_size,
+            self_collision_offset_m=self.planning_self_collision_offset_m,
+        )
         return clearances
 
     def clearance_gradient_batch(self, q_batch: np.ndarray, eps: float = 1e-3) -> np.ndarray:
@@ -511,6 +754,88 @@ class UR5PointCloudCollisionChecker:
 
     def clearance(self, q: np.ndarray) -> float:
         return float(self.clearance_batch(np.asarray(q, dtype=np.float32))[0])
+
+    def describe_clearance(self, q: np.ndarray) -> dict[str, object]:
+        """Identify the closest modeled link/obstacle for one configuration."""
+        link_names = (
+            "shoulder_link", "upper_arm_link", "forearm_link",
+            "wrist_1_link", "wrist_2_link", "wrist_3_link",
+        )
+        q_t = torch.as_tensor(
+            np.asarray(q, dtype=np.float32).reshape(1, 6),
+            dtype=torch.float32,
+            device=self.device,
+        )
+        centers, radii, link_ids, _joint_frames = self._sphere_samples_batch_torch(q_t)
+        centers = centers[0]
+        radii = radii[0]
+        best = {
+            "source": "none", "clearance_m": float("inf"),
+            "robot_link": "unknown", "obstacle_index": -1,
+        }
+        if int(self.occupied_points_t.shape[0]) > 0:
+            distances = torch.cdist(centers, self.occupied_points_t)
+            point_distance, point_index = torch.min(distances, dim=1)
+            clearance = point_distance - radii
+            sphere_index = int(torch.argmin(clearance).item())
+            value = float(clearance[sphere_index].item())
+            if value < float(best["clearance_m"]):
+                best = {
+                    "source": "occupied_point",
+                    "clearance_m": value,
+                    "robot_link": link_names[int(link_ids[sphere_index].item()) - 1],
+                    "obstacle_index": int(point_index[sphere_index].item()),
+                    "robot_sphere_center": centers[sphere_index].detach().cpu().tolist(),
+                    "obstacle_point": self.occupied_points_t[
+                        point_index[sphere_index]
+                    ].detach().cpu().tolist(),
+                }
+        if int(self.box_centers_t.shape[0]) > 0:
+            delta = centers[:, None, :] - self.box_centers_t[None, :, :]
+            q_box = torch.abs(delta) - self.box_half_extents_t[None, :, :]
+            outside = torch.clamp(q_box, min=0.0)
+            signed = torch.linalg.norm(outside, dim=2) + torch.minimum(
+                torch.max(q_box, dim=2).values,
+                torch.zeros((), dtype=torch.float32, device=self.device),
+            )
+            signed = self._box_distance_candidates(signed, 1)
+            clearance = signed - radii[:, None]
+            flat_index = int(torch.argmin(clearance).item())
+            sphere_index = flat_index // int(clearance.shape[1])
+            box_index = flat_index % int(clearance.shape[1])
+            value = float(clearance[sphere_index, box_index].item())
+            if value < float(best["clearance_m"]):
+                best = {
+                    "source": "box",
+                    "clearance_m": value,
+                    "robot_link": link_names[int(link_ids[sphere_index].item()) - 1],
+                    "obstacle_index": int(box_index),
+                    "robot_sphere_center": centers[sphere_index].detach().cpu().tolist(),
+                    "box": self.box_obstacles[box_index].tolist(),
+                }
+        if int(self.self_collision_pair_i_t.numel()) > 0:
+            pair_i = self.self_collision_pair_i_t
+            pair_j = self.self_collision_pair_j_t
+            clearance = (
+                torch.linalg.norm(centers[pair_i] - centers[pair_j], dim=1)
+                - radii[pair_i] - radii[pair_j]
+                + self.planning_self_collision_offset_m
+            )
+            pair_index = int(torch.argmin(clearance).item())
+            value = float(clearance[pair_index].item())
+            if value < float(best["clearance_m"]):
+                first = int(pair_i[pair_index].item())
+                second = int(pair_j[pair_index].item())
+                best = {
+                    "source": "self_collision",
+                    "clearance_m": value,
+                    "robot_link": link_names[int(link_ids[first].item()) - 1],
+                    "other_robot_link": link_names[int(link_ids[second].item()) - 1],
+                    "obstacle_index": -1,
+                    "first_sphere_center": centers[first].detach().cpu().tolist(),
+                    "second_sphere_center": centers[second].detach().cpu().tolist(),
+                }
+        return best
 
     def clearance_gradient(self, q: np.ndarray, eps: float = 1e-3) -> np.ndarray:
         return self.clearance_gradient_batch(np.asarray(q, dtype=np.float32), eps=eps)[0].astype(np.float64)
@@ -727,19 +1052,41 @@ class UR5SDFCollisionChecker(UR5PointCloudCollisionChecker):
         return d, g
 
     def clearance_and_normal_batch(
-        self, q_batch: np.ndarray, obstacle_chunk_size: int = 2048
+        self,
+        q_batch: np.ndarray,
+        obstacle_chunk_size: int = 2048,
+        self_collision_offset_m: float = 0.0,
     ) -> tuple[np.ndarray, np.ndarray]:
         q_batch = np.asarray(q_batch, dtype=np.float32)
         if q_batch.ndim == 1:
             q_batch = q_batch[None, :]
         if len(q_batch) == 0:
             return np.zeros((0,), dtype=np.float32), np.zeros((0, 6), dtype=np.float32)
-        if self.sdf_grid is None and len(self.box_obstacles) == 0:
-            return np.ones((len(q_batch),), dtype=np.float32), np.zeros((len(q_batch), 6), dtype=np.float32)
-
         with torch.no_grad():
             q_t = torch.as_tensor(q_batch, dtype=torch.float32, device=self.device)
             centers, radii, sphere_link_ids, joint_frames_before = self._sphere_samples_batch_torch(q_t)
+            if self.sdf_grid is None and len(self.box_obstacles) == 0:
+                clearances, joint_grad = self._merge_self_collision_result(
+                    torch.ones(
+                        (len(q_batch),),
+                        dtype=torch.float32,
+                        device=self.device,
+                    ),
+                    torch.zeros(
+                        (len(q_batch), 6),
+                        dtype=torch.float32,
+                        device=self.device,
+                    ),
+                    centers,
+                    radii,
+                    sphere_link_ids,
+                    joint_frames_before,
+                    self_collision_offset_m=self_collision_offset_m,
+                )
+                return (
+                    clearances.detach().cpu().numpy().astype(np.float32),
+                    joint_grad.detach().cpu().numpy().astype(np.float32),
+                )
             flat_centers = centers.reshape(-1, 3)
             flat_count = int(flat_centers.shape[0])
 
@@ -809,6 +1156,15 @@ class UR5SDFCollisionChecker(UR5PointCloudCollisionChecker):
             )
             zero_mask = ((~selected_use_box) & (closest_dist <= 1e-8))[:, None]
             joint_grad = torch.where(zero_mask, torch.zeros_like(joint_grad), joint_grad)
+            clearances, joint_grad = self._merge_self_collision_result(
+                clearances,
+                joint_grad,
+                centers,
+                radii,
+                sphere_link_ids,
+                joint_frames_before,
+                self_collision_offset_m=self_collision_offset_m,
+            )
             return (
                 clearances.detach().cpu().numpy().astype(np.float32),
                 joint_grad.detach().cpu().numpy().astype(np.float32),
@@ -852,10 +1208,16 @@ def make_ur5_collision_checker(
     )
 
 
-def wrist_camera_collision_spheres(camera_in_tool: np.ndarray) -> np.ndarray:
-    """Conservatively represent the wrist camera body and its small bracket."""
+def wrist_camera_collision_spheres(
+    camera_in_tool: np.ndarray | None = None,
+) -> np.ndarray:
+    """Represent the Gazebo wrist camera and bracket in the tool0 frame."""
 
-    transform = np.asarray(camera_in_tool, dtype=np.float64).reshape(4, 4)
+    if camera_in_tool is None:
+        transform = np.eye(4, dtype=np.float64)
+        transform[:3, 3] = [0.0, -0.08, 0.02]
+    else:
+        transform = np.asarray(camera_in_tool, dtype=np.float64).reshape(4, 4)
     center = transform[:3, 3]
     # Exact circumsphere radius of the URDF camera collision box.
     radius = float(np.linalg.norm(np.asarray([0.02, 0.02, 0.01], dtype=np.float64)))

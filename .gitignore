@@ -21,6 +21,12 @@ src/mntfields_rgbd_model/
 *.bag
 *.db3
 
+# Small, reviewed release artifacts used by the clone-and-run smoke tests.
+!pretrained/
+!pretrained/obstacle_cabinet/
+!pretrained/obstacle_cabinet/*.pt
+!pretrained/obstacle_cabinet/*.npz
+
 # Local notes, papers, screenshots, and scratch scripts
 *.pdf
 *.png

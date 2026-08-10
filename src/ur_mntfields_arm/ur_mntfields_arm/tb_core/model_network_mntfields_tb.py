@@ -21,6 +21,7 @@ class NN(torch.nn.Module):
 
     def __init__(self, device: str, dim: int, B: Tensor):
         super().__init__()
+        self._inference_weight_cache: dict[int, Tensor] = {}
         self.dim = int(dim)
         self.hidden_dim = 256
         self.B = B.T.to(device)
@@ -66,7 +67,29 @@ class NN(torch.nn.Module):
         return weight * scale.unsqueeze(1)
 
     def _linear(self, x: Tensor, layer: Linear) -> Tensor:
-        return x @ self.lip_norm(layer.weight).T + layer.bias
+        weight = self._inference_weight_cache.get(id(layer))
+        if weight is None or self.training:
+            weight = self.lip_norm(layer.weight)
+        return x @ weight.T + layer.bias
+
+    def prepare_inference_cache(self) -> None:
+        """Cache frozen Lipschitz-normalized weights used by field queries."""
+        if self.training:
+            return
+        with torch.no_grad():
+            self._inference_weight_cache = {
+                id(layer): self.lip_norm(layer.weight).detach()
+                for layer in list(self.encoder) + list(self.pe_gate)
+            }
+
+    def train(self, mode: bool = True):
+        result = super().train(mode)
+        if mode:
+            # Optimizer updates invalidate every cached transformed weight.
+            self._inference_weight_cache.clear()
+        elif not self._inference_weight_cache:
+            self.prepare_inference_cache()
+        return result
 
     def out(self, coords: Tensor) -> tuple[Tensor, Tensor, Tensor]:
         coords = coords.clone().detach().requires_grad_(True)

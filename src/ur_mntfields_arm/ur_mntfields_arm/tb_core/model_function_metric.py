@@ -68,7 +68,7 @@ class Function:
             x,
             torch.ones_like(y),
             only_inputs=True,
-            retain_graph=True,
+            retain_graph=create_graph,
             create_graph=create_graph,
         )[0]
 

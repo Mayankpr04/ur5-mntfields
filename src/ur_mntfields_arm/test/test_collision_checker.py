@@ -6,6 +6,7 @@ from ur_mntfields_arm.collision_checker import (
     UR5SDFCollisionChecker,
     wrist_camera_collision_spheres,
 )
+from ur_mntfields_arm.ur5_kinematics import UR5Kinematics
 
 
 def test_wrist_camera_collision_sphere_matches_mount_and_box_circumsphere():
@@ -15,6 +16,14 @@ def test_wrist_camera_collision_sphere_matches_mount_and_box_circumsphere():
     assert spheres.shape == (3, 4)
     assert np.allclose(spheres[-1, :3], [0.0, -0.08, 0.02])
     assert spheres[-1, 3] == np.linalg.norm([0.02, 0.02, 0.01])
+
+
+def test_wrist_camera_collision_sphere_defaults_to_gazebo_mount():
+    """Keep custom planning geometry aligned with the Gazebo camera URDF."""
+    spheres = wrist_camera_collision_spheres()
+    assert spheres.shape == (3, 4)
+    assert np.allclose(spheres[-1, :3], [0.0, -0.08, 0.02])
+    assert np.isclose(spheres[-1, 3], 0.03)
 
 
 def test_support_box_masks_only_fixed_base_attachment_spheres():
@@ -87,3 +96,21 @@ def test_robot_self_filter_removes_points_inside_collision_spheres():
 
     assert removed == 2
     np.testing.assert_allclose(filtered, [[0.40, -0.1, 0.4]])
+
+
+def test_forearm_wrist2_offset_changes_only_that_pair_family():
+    kin = UR5Kinematics()
+    checker = UR5PointCloudCollisionChecker(
+        kin,
+        np.zeros((0, 3), dtype=np.float32),
+        forearm_wrist2_pair_offset_m=0.019,
+    )
+    link_i = checker.flat_sphere_link_ids_t[checker.self_collision_pair_i_t]
+    link_j = checker.flat_sphere_link_ids_t[checker.self_collision_pair_j_t]
+    calibrated = ((link_i == 3) & (link_j == 5)) | ((link_i == 5) & (link_j == 3))
+
+    assert torch.allclose(
+        checker.self_collision_pair_offsets_t[calibrated],
+        torch.full_like(checker.self_collision_pair_offsets_t[calibrated], 0.019),
+    )
+    assert torch.count_nonzero(checker.self_collision_pair_offsets_t[~calibrated]) == 0

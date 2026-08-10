@@ -173,13 +173,38 @@ class UR5Kinematics:
             jac[:, idx] = -diff / eps
         return jac
 
-    def _solve_ik_local(self, desired_tool_pose: np.ndarray, seed: np.ndarray, max_iters: int = 120) -> np.ndarray | None:
+    def geometric_jacobian(self, q: np.ndarray) -> np.ndarray:
+        """Exact base-frame spatial Jacobian for the UR DH chain."""
+        frames = self.fk_all(q)
+        tool_xyz = frames[-1][:3, 3]
+        jac = np.zeros((6, 6), dtype=np.float64)
+        for index in range(6):
+            joint_xyz = frames[index][:3, 3]
+            joint_axis = frames[index][:3, 2]
+            jac[:3, index] = np.cross(
+                joint_axis, tool_xyz - joint_xyz
+            )
+            jac[3:, index] = joint_axis
+        return jac
+
+    def _solve_ik_local(
+        self,
+        desired_tool_pose: np.ndarray,
+        seed: np.ndarray,
+        max_iters: int = 30,
+        *,
+        position_tolerance_m: float = 0.03,
+        rotation_tolerance_rad: float = 0.20,
+    ) -> np.ndarray | None:
         desired_tool_pose = np.asarray(desired_tool_pose, dtype=np.float64)
 
         def _accept(q_candidate: np.ndarray) -> np.ndarray | None:
             cur = self.fk(q_candidate)
             err = pose_error(cur, desired_tool_pose)
-            if np.linalg.norm(err[:3]) < 0.03 and np.linalg.norm(err[3:]) < 0.20:
+            if (
+                np.linalg.norm(err[:3]) < position_tolerance_m
+                and np.linalg.norm(err[3:]) < rotation_tolerance_rad
+            ):
                 return self.clamp(q_candidate)
             return None
 
@@ -191,11 +216,96 @@ class UR5Kinematics:
             accepted = _accept(q)
             if accepted is not None:
                 return accepted
-            jac = self.numerical_jacobian(q)
+            jac = self.geometric_jacobian(q)
             lhs = jac.T @ jac + lam * np.eye(6, dtype=np.float64)
             step = np.linalg.solve(lhs, jac.T @ err)
             q = self.clamp(q + step)
         return None
+
+    def solve_ik_candidates(
+        self,
+        desired_tool_pose: np.ndarray,
+        seeds: list[np.ndarray],
+        *,
+        max_solutions: int = 8,
+        uniqueness_rad: float = 0.04,
+        max_iters: int = 120,
+    ) -> list[np.ndarray]:
+        """Return distinct local IK solutions reached from several nearby seeds.
+
+        This deliberately does not enumerate the large global restart grid.
+        During Cartesian path lifting every parent branch supplies nearby
+        seeds, allowing branches to split while retaining joint continuity.
+        """
+        solutions: list[np.ndarray] = []
+        for seed in seeds:
+            solution = self._solve_ik_local(
+                desired_tool_pose,
+                seed,
+                max_iters=max_iters,
+                position_tolerance_m=0.03,
+                rotation_tolerance_rad=0.20,
+            )
+            if solution is None:
+                continue
+            if any(
+                float(np.max(np.abs(solution - existing))) < uniqueness_rad
+                for existing in solutions
+            ):
+                continue
+            solutions.append(solution)
+            if len(solutions) >= max(1, int(max_solutions)):
+                break
+        return solutions
+
+    def solve_ik_global_candidates(
+        self,
+        desired_tool_pose: np.ndarray,
+        seed: np.ndarray,
+        *,
+        max_solutions: int = 16,
+    ) -> list[np.ndarray]:
+        """Search genuinely separated UR shoulder/elbow/wrist seed families.
+
+        Small perturbations normally converge back to one numerical basin.
+        These structured seeds are intentionally separated by roughly a half
+        turn so the nonlinear solver can expose distinct UR5 IK families.
+        """
+        reference = np.asarray(seed, dtype=np.float64).reshape(6)
+        seeds: list[np.ndarray] = [self.clamp(reference)]
+        pan_values = (reference[0], reference[0] - np.pi, reference[0] + np.pi)
+        lift_values = (-1.2,)
+        elbow_values = (-1.7, 1.7)
+        wrist2_values = (-1.57, 1.57)
+        wrist3_values = (reference[5], reference[5] + np.pi)
+        for pan in pan_values:
+            for lift in lift_values:
+                for elbow in elbow_values:
+                    for wrist2 in wrist2_values:
+                        for wrist3 in wrist3_values:
+                            wrist1 = -np.pi - lift - elbow
+                            seeds.append(self.clamp(np.array(
+                                [pan, lift, elbow, wrist1, wrist2, wrist3],
+                                dtype=np.float64,
+                            )))
+        return self.solve_ik_candidates(
+            desired_tool_pose,
+            seeds,
+            max_solutions=max_solutions,
+            uniqueness_rad=0.08,
+            max_iters=220,
+        )
+
+    def solve_ik_recovery(
+        self,
+        desired_tool_pose: np.ndarray,
+        seed: np.ndarray,
+        *,
+        max_restarts: int = 4,
+    ) -> np.ndarray | None:
+        """Bounded nonlinear recovery after local branch propagation fails."""
+        seeds = self._ik_restart_seeds_fast(seed)[:max(1, int(max_restarts))]
+        return self._solve_ik_restarts(desired_tool_pose, seeds)
 
     def _ik_restart_seeds_fast(self, seed: np.ndarray) -> list[np.ndarray]:
         mid = 0.5 * (self.joint_min + self.joint_max)

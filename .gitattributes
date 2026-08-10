@@ -1,0 +1,3 @@
+# Keep release model artifacts out of textual diffs without requiring Git LFS.
+pretrained/obstacle_cabinet/*.pt binary
+pretrained/obstacle_cabinet/*.npz binary
