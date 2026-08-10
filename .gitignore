@@ -21,6 +21,12 @@ src/mntfields_rgbd_model/
 *.bag
 *.db3
 
+# Reviewed release artifacts used by the pretrained workspace smoke test.
+!pretrained/
+!pretrained/obstacle_cabinet/
+!pretrained/obstacle_cabinet/*.pt
+!pretrained/obstacle_cabinet/*.npz
+
 # Local notes, papers, screenshots, and scratch scripts
 *.pdf
 *.png

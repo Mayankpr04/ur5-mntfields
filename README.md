@@ -11,6 +11,18 @@ ROS 2 workspace packages for online MNTFields/NTFields-style exploration with a 
 
 Generated training outputs, checkpoints, point clouds, images, build products, and external reference repositories are intentionally ignored.
 
+## Try the pretrained 3-D workspace field
+
+The workspace branch includes an obstacle-cabinet checkpoint and fused map.
+Run its three-leg offline rollout test directly from the source tree:
+
+```bash
+./scripts/run_pretrained_workspace_test.sh cpu
+```
+
+Pass `cuda:0` instead of `cpu` on a CUDA-enabled machine. The generated plot
+is written to `workspace_pretrained_rollouts.png`.
+
 ## Branches
 
 - `main`: empty-cabinet simulation and baseline online training stack.

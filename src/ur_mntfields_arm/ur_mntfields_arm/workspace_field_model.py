@@ -39,7 +39,11 @@ from ur_mntfields_arm.workspace_training import (
 )
 
 
-WORKSPACE_ARCHITECTURE_VERSION = "mntfields_tb_workspace_xyz_v3"
+WORKSPACE_ARCHITECTURE_VERSION = "mntfields_tb_workspace_xyz_v4"
+COMPATIBLE_WORKSPACE_ARCHITECTURE_VERSIONS = {
+    WORKSPACE_ARCHITECTURE_VERSION,
+    "mntfields_tb_workspace_xyz_v3",
+}
 
 
 class WorkspaceFieldModel:
@@ -461,9 +465,13 @@ class WorkspaceFieldModel:
 
     def load_checkpoint(self, path: str | Path, *, certified_execution: bool = False) -> None:
         payload = torch.load(Path(path), map_location=self.device)
-        if payload.get("coordinate_space") != "workspace_xyz" or payload.get("architecture_version") != WORKSPACE_ARCHITECTURE_VERSION:
+        if (
+            payload.get("coordinate_space") != "workspace_xyz"
+            or payload.get("architecture_version")
+            not in COMPATIBLE_WORKSPACE_ARCHITECTURE_VERSIONS
+        ):
             raise RuntimeError(
-                "Workspace mode requires an mntfields_tb_workspace_xyz_v3 checkpoint; "
+                "Workspace mode requires a compatible mntfields_tb_workspace_xyz checkpoint; "
                 "older workspace checkpoints use a different network and are incompatible"
             )
         if certified_execution and not bool(payload.get("certification_passed", False)):
