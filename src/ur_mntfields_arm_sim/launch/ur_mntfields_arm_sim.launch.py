@@ -1,5 +1,5 @@
 from launch import LaunchDescription
-from launch.actions import DeclareLaunchArgument, IncludeLaunchDescription
+from launch.actions import DeclareLaunchArgument, IncludeLaunchDescription, Shutdown
 from launch.conditions import IfCondition
 from launch.launch_description_sources import PythonLaunchDescriptionSource
 from launch.substitutions import LaunchConfiguration, PathJoinSubstitution
@@ -14,6 +14,7 @@ def generate_launch_description():
     sim_launch_rviz = LaunchConfiguration("sim_launch_rviz")
     output_dir = LaunchConfiguration("output_dir")
     clearance_backend = LaunchConfiguration("clearance_backend")
+    field_space_backend = LaunchConfiguration("field_space_backend")
     ur_control = IncludeLaunchDescription(
         PythonLaunchDescriptionSource(
             [FindPackageShare("ur_robot_driver"), "/launch/ur_control.launch.py"]
@@ -44,7 +45,12 @@ def generate_launch_description():
         executable="arm_mntfields_explorer",
         name="arm_mntfields_explorer",
         output="screen",
-        parameters=[cfg, {"output_dir": output_dir, "clearance_backend": clearance_backend}],
+        parameters=[cfg, {
+            "output_dir": output_dir,
+            "clearance_backend": clearance_backend,
+            "field_space_backend": field_space_backend,
+        }],
+        on_exit=Shutdown(reason="online field training process exited"),
     )
 
     executor = Node(
@@ -72,6 +78,11 @@ def generate_launch_description():
                 "clearance_backend",
                 default_value="original",
                 description="Clearance backend for sampling/planning: original or sdf",
+            ),
+            DeclareLaunchArgument(
+                "field_space_backend",
+                default_value="cspace",
+                description="Neural field coordinates: cspace or workspace",
             ),
             ur_control,
             depth_sim,

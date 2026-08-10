@@ -58,6 +58,15 @@ def ray_box_intersection(origin: np.ndarray, direction: np.ndarray, box: SceneBo
     return float(tmin if tmin > 0.0 else tmax)
 
 
+def ray_distance_to_axial_depth(
+    ray_distance: np.ndarray, unit_directions: np.ndarray
+) -> np.ndarray:
+    """Convert distance along unit camera rays to pinhole optical-axis Z."""
+    distance = np.asarray(ray_distance, dtype=np.float32)
+    directions = np.asarray(unit_directions, dtype=np.float32)
+    return distance * directions[..., 2]
+
+
 class SyntheticDepthCamera(Node):
     def __init__(self):
         super().__init__("synthetic_depth_camera")
@@ -119,18 +128,23 @@ class SyntheticDepthCamera(Node):
         norms = np.linalg.norm(dirs, axis=-1, keepdims=True)
         return (dirs / norms).astype(np.float32)
 
-    def _lookup_pose(self) -> np.ndarray | None:
+    def _lookup_pose(self) -> tuple[np.ndarray, object] | None:
         try:
             tf = self.tf_buffer.lookup_transform(self.base_frame, self.camera_frame, rclpy.time.Time())
         except TransformException as exc:
             self.get_logger().warn(f"Camera TF unavailable: {exc}")
             return None
-        return _transform_to_matrix(tf)
+        # The depth rays below are generated from this exact transform. Stamp
+        # the image with the transform's time, not a later wall/sim time, so
+        # the mapping node selects the matching joint state while the wrist is
+        # moving. A later stamp sweeps static cabinet surfaces into a fan.
+        return _transform_to_matrix(tf), tf.header.stamp
 
     def _tick(self):
-        pose = self._lookup_pose()
-        if pose is None:
+        pose_at_stamp = self._lookup_pose()
+        if pose_at_stamp is None:
             return
+        pose, exposure_stamp = pose_at_stamp
         self.frame_count += 1
         depth = np.full((self.height, self.width), 0.0, dtype=np.float32)
         origin = pose[:3, 3]
@@ -146,8 +160,19 @@ class SyntheticDepthCamera(Node):
             dist = np.where(tmin > 0.0, tmin, tmax)
             hit = (tmax >= 0.0) & (tmin <= tmax) & (dist >= self.min_depth) & (dist <= self.max_depth)
             best = np.where(hit & (dist < best), dist, best)
-        hit = np.isfinite(best)
-        depth.reshape(-1)[hit] = best[hit].astype(np.float32, copy=False)
+        # A ROS pinhole depth image stores optical-axis Z, whereas ``best`` is
+        # distance travelled along a unit ray. Publishing the ray distance as
+        # Z makes every planar surface bow away from the camera; accumulated
+        # views then form a fan instead of one cabinet surface.
+        axial_depth = ray_distance_to_axial_depth(
+            best, self._dirs_c.reshape(-1, 3)
+        )
+        hit = (
+            np.isfinite(axial_depth)
+            & (axial_depth >= self.min_depth)
+            & (axial_depth <= self.max_depth)
+        )
+        depth.reshape(-1)[hit] = axial_depth[hit].astype(np.float32, copy=False)
 
         valid = depth > 0.0
         if np.any(valid):
@@ -160,7 +185,7 @@ class SyntheticDepthCamera(Node):
             )
 
         img = Image()
-        img.header = Header(frame_id=self.camera_frame, stamp=self.get_clock().now().to_msg())
+        img.header = Header(frame_id=self.camera_frame, stamp=exposure_stamp)
         img.height = self.height
         img.width = self.width
         img.encoding = "32FC1"

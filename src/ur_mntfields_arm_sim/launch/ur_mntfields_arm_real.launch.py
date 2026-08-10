@@ -1,5 +1,5 @@
 from launch import LaunchDescription
-from launch.actions import DeclareLaunchArgument
+from launch.actions import DeclareLaunchArgument, Shutdown
 from launch.conditions import IfCondition
 from launch.substitutions import LaunchConfiguration, PathJoinSubstitution
 from launch_ros.actions import Node
@@ -17,6 +17,7 @@ def generate_launch_description():
     start_trajectory_executor = LaunchConfiguration("start_trajectory_executor")
     start_scene_boxes_publisher = LaunchConfiguration("start_scene_boxes_publisher")
     clearance_backend = LaunchConfiguration("clearance_backend")
+    field_space_backend = LaunchConfiguration("field_space_backend")
     scene_boxes = LaunchConfiguration("scene_boxes")
     scene_boxes_frame = LaunchConfiguration("scene_boxes_frame")
 
@@ -60,11 +61,13 @@ def generate_launch_description():
             {
                 "use_sim_time": False,
                 "clearance_backend": clearance_backend,
+                "field_space_backend": field_space_backend,
                 "enable_trajectory_publish": enable_trajectory_publish,
                 "scene_boxes": [scene_boxes],
                 "scene_boxes_frame": scene_boxes_frame,
             },
         ],
+        on_exit=Shutdown(reason="online field training process exited"),
     )
 
     scene_boxes_publisher = Node(
@@ -117,6 +120,11 @@ def generate_launch_description():
                 "clearance_backend",
                 default_value="sdf",
                 description="Collision checker backend: original or sdf.",
+            ),
+            DeclareLaunchArgument(
+                "field_space_backend",
+                default_value="cspace",
+                description="Neural field coordinates: cspace or workspace",
             ),
             DeclareLaunchArgument(
                 "scene_boxes",

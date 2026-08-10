@@ -1,0 +1,3 @@
+# Keep pretrained model artifacts out of textual diffs without requiring LFS.
+pretrained/obstacle_cabinet/*.pt binary
+pretrained/obstacle_cabinet/*.npz binary
